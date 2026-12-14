@@ -22,11 +22,11 @@ monitoring tools of a field monitor. The same app also runs on [Android TV](#and
 
 - **NDI® High Bandwidth** sources from the network. NDI® can be network-intensive, so a **USB-C Ethernet adapter** is
   strongly recommended.
-- **Additional NDI® senders** outside mDNS discovery can be added by their IP address in the Settings.
-- **NDI® Discovery Server**: enter one or more servers in the Settings to find senders through them in addition to
-  mDNS, e.g. on a network that filters multicast. The NDI® library reads the server when the app starts, so the app
-  offers a restart after a change.
-- **Low Bandwidth Mode** uses the NDI® proxy stream instead of full resolution, for phones on Wi-Fi.
+- **NDI® HX** H.264 and HEVC access units go directly to Android MediaCodec, with hardware decoding preferred.
+  SpeedHQ SHQ0, SHQ2 and SHQ7 use FFmpeg. Audio supports PCM, AAC and mono/stereo Opus.
+- **Discovery** uses local mDNS. Add an exact sender endpoint such as `camera.local:5962` in Settings.
+  A bare host or IPv4 address lists senders via TCP 5960, falling back to port 5961 if no list is available. An explicit port bypasses lookup. Transport is TCP at full quality.
+- See [TODO](TODO.md) for missing SDK features, alpha limitations and outstanding device tests.
 - **UVC capture cards**, such as USB HDMI grabbers, show up as sources as soon as they are plugged in. See
   [Which UVC capture cards work?](#which-uvc-capture-cards-work)
 - **Default source**: long-press a source to open it automatically when the app starts, after a short countdown.
@@ -46,7 +46,7 @@ Tap a tool button to turn the tool on or off, long-press it for its settings.
 ### Stream
 
 - **NDI® tally**: red for program, green for preview, in the top bar and as a border around the picture.
-- **Audio**: NDI® audio in sync with the picture, with a stereo level meter and a jitter buffer of 50 to 200 ms. Muted,
+- **Audio**: NDI® audio in sync with the picture, with a stereo level meter and a jitter buffer of up to 400 ms with video. Muted,
   the picture is shown with the lowest latency. For UVC sources the card's USB audio input is played and metered as
   well. This needs the microphone permission, which the app asks for together with the camera permission.
 - **Audio settings** (long-press AUDIO):
@@ -69,9 +69,6 @@ Tap a tool button to turn the tool on or off, long-press it for its settings.
   or a pop-up window, and a source picked in the list switches the open stream. When you leave the app, e.g. with the
   home button, the stream shrinks into a picture-in-picture window (Android 8 and newer) that shows only the picture
   and the tally.
-- **Receiver control**: with an NDI® Discovery Server set, FeedWatch registers there as a receiver under the device's
-  name. Controllers such as NDI® Discovery see which source it shows and can switch it to another source or disconnect
-  it. Two switches in the Settings turn the advertising and the control off.
 
 ### Android TV
 
@@ -95,7 +92,7 @@ Tested on a Philips TV with Android 12. The APK is the same as for phones; insta
 
 - Java Development Kit (JDK) 17
 - Android SDK Platform 36, NDK 27.3.13750724 and CMake 3.22.1
-- NDI SDK for Android
+- Linux or macOS with Git, curl, shasum, tar with xz support, GNU Make and a POSIX shell
 
 ### 1. Set up JDK 17
 
@@ -113,16 +110,19 @@ The JDK only runs the build. The app itself is compiled for Java 8.
 Install Android SDK Platform 36 and, from the SDK Manager's SDK Tools, NDK 27.3.13750724 and CMake 3.22.1. See
 [Set up the Android 16 SDK](https://developer.android.com/about/versions/16/setup-sdk).
 
-### 3. Add the NDI SDK for Android
+### 3. Check out libnoidea
 
-`libndi.so` and the NDI headers are not part of this repository. Download the NDI SDK for Android from the
-[official site](https://ndi.video/for-developers/ndi-sdk/download/) and run its installer, which asks you to accept the
-NDI SDK license. Then copy the headers and the libraries of the Android ABIs into the project:
+Run from the FeedWatch directory. Skip cloning if you already have the HX checkout.
 
 ```sh
-cp "<NDI_SDK_INSTALL_DIR>/NDI SDK for Android/include/"* app/src/main/cpp/include/
-cp -R "<NDI_SDK_INSTALL_DIR>/NDI SDK for Android/lib/"* app/src/main/jniLibs/
+git clone --branch hx-passthrough https://github.com/matiaspl/libnoidea.git ../libnoidea
+git -C ../libnoidea checkout 722efaa35e0ab02b5fb0f08cb18ef6a84f1eec58
 ```
+
+Override the location with `-PlibnoideaDir=/path/to/libnoidea`. The first native build downloads
+[FFmpeg 7.1.3](https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz), checks its SHA-256 and builds
+the SpeedHQ decoder and pixel conversion code per ABI under `app/build/speedhq`.
+Remove any legacy SDK files previously copied into `app/src/main/jniLibs`.
 
 ### 4. Build
 
@@ -132,25 +132,38 @@ cp -R "<NDI_SDK_INSTALL_DIR>/NDI SDK for Android/lib/"* app/src/main/jniLibs/
 
 The APK is written to `app/build/outputs/apk/debug/`.
 
+### 5. Exercise the receiver on an emulator
+
+Run `python3 tools/ndi-loopback.py` on the host. This requires a C compiler and a host FFmpeg
+with libx264, libx265 and SpeedHQ encoding. Add `10.0.2.2:15963` to FeedWatch on the Android
+emulator, then open the source. It cycles through H.264, HEVC, SHQ0 and SHQ2 with silent PCM.
+After each cycle the sender closes the connection to exercise automatic reconnection.
+
+For a 30-minute test, run `python3 tools/ndi-loopback.py --codecs H264 --seconds 1800`.
+Use `adb logcat -s FeedWatch NdiAudioPlayer` for periodic frame and audio counters.
+The emulator cannot establish physical decoder performance or compatibility with commercial senders.
+
 ## FAQ
 
 ### Is NDI® HX supported?
 
-No, not at the moment. I built a working prototype, but receiving NDI® HX streams for longer than 5 minutes currently
-requires an NDI® Advanced SDK license. Even with such a license, which I do not have, publishing the source code would
-not help: the license itself cannot be published, so anyone who wanted to use the feature would have to obtain it
-on their own.
+HX playback is experimental. The decoder name and HW/SW selection appear in stream statistics.
+Actual support depends on the Android codec and sender format.
+
+### Why do I hear audio before a Test Patterns picture appears?
+
+FeedWatch requests classic SpeedHQ because FFmpeg does not support the extended skip-block and short-DC modes.
+A static sender may have cached a frame in the extended format. Change the pattern once while connected
+to send a fresh frame. The loopback test checks the negotiated coding modes.
 
 ### Do I need Ethernet, or does Wi-Fi work?
 
-NDI® High Bandwidth streams need a lot of bandwidth, so a USB-C Ethernet adapter gives the most stable picture. On
-Wi-Fi, turn on **Low Bandwidth Mode** to receive the sender's proxy stream instead.
+NDI® High Bandwidth streams need a lot of bandwidth, so a USB-C Ethernet adapter gives the most stable picture. Use HX on lower bandwidth networks.
 
 ### My NDI® sender does not show up in the source list
 
 Sources are found by mDNS. Some networks, especially Wi-Fi networks with multicast filtering, do not pass mDNS traffic.
-Add the sender by its IP address in the Settings, or, if the network has an NDI® Discovery Server, enter the server
-there.
+Enter the sender host and stream port manually in Settings.
 
 ### Which UVC capture cards work?
 
@@ -168,6 +181,8 @@ needs its power cycled.
 Another app that opens USB cameras when they are attached can hold the card. Close it or keep it from opening the card.
 
 ## License
+
+The Android build includes [libnoidea](https://github.com/matiaspl/libnoidea) and [FFmpeg](https://ffmpeg.org/), both under LGPL 2.1 or later. See the pinned sources and build instructions above.
 
 This project is licensed under the Apache License 2.0. See the included [LICENSE](LICENSE) file.
 

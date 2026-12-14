@@ -2,7 +2,7 @@
     <string name="app_name">FeedWatch</string>
     <string name="menu_settings">Settings</string>
     <string name="menu_about">About</string>
-    <string name="ndi_license">This application uses the NDI® SDK. NDI® is a registered trademark of Vizrt NDI AB.\n\nhttps://ndi.video/</string>
+    <string name="ndi_license">FeedWatch uses libnoidea and FFmpeg (LGPL 2.1 or later). NDI® is a registered trademark of Vizrt NDI AB.\n\nhttps://ndi.video/</string>
     <string name="ndi_notice">NDI® is a registered trademark of Vizrt NDI AB.\nhttps://ndi.video/</string>
 
     <!-- Source list -->
@@ -23,12 +23,12 @@
     <!-- Settings -->
     <string name="settings_section_network">Network</string>
     <string name="settings_additional_sources">Additional NDI® sources</string>
-    <string name="settings_additional_sources_summary">IP addresses of NDI senders outside mDNS discovery</string>
+    <string name="settings_additional_sources_summary">Enter a host to list its streams or host:port for one stream</string>
     <string name="settings_additional_sources_empty">No additional sources yet</string>
-    <string name="settings_additional_source_hint">IP address</string>
+    <string name="settings_additional_source_hint">Host or host:port</string>
     <string name="settings_additional_source_add">Add</string>
     <string name="settings_additional_source_remove">Remove source</string>
-    <string name="settings_additional_source_invalid">Enter an IP address like 192.168.1.20</string>
+    <string name="settings_additional_source_invalid">Enter a host or address like 192.168.1.20:5961</string>
     <string name="settings_additional_source_duplicate">This address is already in the list</string>
     <string name="settings_discovery_server">NDI® Discovery Server</string>
     <string name="settings_discovery_server_summary">Find sources through a discovery server in addition to mDNS. Several servers are separated by commas, the port defaults to 5959</string>
@@ -142,7 +142,8 @@
     <string name="stats_skipped">Skipped</string>
     <string name="stats_decode_time">Decode time</string>
     <string name="stats_audio_delay">Audio delay</string>
-    <string name="stats_audio_dropped">Audio dropped</string>
+    <string name="stats_audio_dropped">Audio packets dropped</string>
+    <string name="stats_audio_overflow">Audio samples dropped</string>
     <string name="stats_audio_buffer">Audio buffer</string>
     <string name="stats_audio_buffer_value">%1$d / %2$d ms</string>
     <string name="stats_audio_underruns">Audio gaps</string>
@@ -160,4 +161,9 @@
     <string name="color_green">Green</string>
     <string name="color_blue">Blue</string>
     <string name="audio_right">R</string>
+    <string name="stats_codec">Video codec</string>
+    <string name="stats_decoder">Decoder</string>
+    <string name="stats_queue">Video queue</string>
+    <string name="stats_keyframes">Keyframe requests</string>
+    <string name="stats_reconnects">Reconnects</string>
 </resources>
