@@ -1,80 +1,141 @@
 package de.daubli.feedwatch.ndi;
 
-import androidx.annotation.Nullable;
+import java.nio.ByteBuffer;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
-public class NdiReceiver extends NdiFrameCleaner {
+/** JNI callbacks borrow packet memory only for the duration of a call. */
+final class NdiReceiver {
+    static final class Packet {
+        ByteBuffer data, extra;
+        int tag, width, height, flags, size;
+        float fps;
+        long pts, dts, timecode, arrival;
+        boolean key() { return (flags & 1) != 0; }
+        boolean hx() { return (flags & 2) != 0; }
+        boolean alpha() { return (flags & 4) != 0; }
+        String name() { return FourCCType.fourCCToString(tag); }
 
-    // NDIlib_recv_bandwidth_e, video and metadata only: the audio comes from a receiver of its own (NdiAudioPlayer),
-    // so with audio off no audio is received at all
-    private static final int BANDWIDTH_LOWEST = 1;
+        static ByteBuffer copy(ByteBuffer old, ByteBuffer source) {
+            if (source == null) return null;
+            if (old == null || old.capacity() < source.remaining())
+                old = ByteBuffer.allocateDirect(source.remaining());
+            old.clear();
+            old.put(source);
+            old.flip();
+            return old;
+        }
 
-    private static final int BANDWIDTH_HIGHEST = 101;
-
-    final long instancePointer;
-
-    public NdiReceiver(boolean lowBandwidthModeEnabled) {
-        this(lowBandwidthModeEnabled, null);
-    }
-
-    /**
-     * @param name how the receiver is listed by an NDI Discovery Server, or null for the library's default
-     */
-    public NdiReceiver(boolean lowBandwidthModeEnabled, @Nullable String name) {
-        this.instancePointer = receiveCreate(lowBandwidthModeEnabled ? BANDWIDTH_LOWEST : BANDWIDTH_HIGHEST, name);
-    }
-
-    public void connect(NdiSource ndiSource ) {
-        if (ndiSource == null) {
-            receiveConnect(instancePointer, null, null);
-        } else {
-            receiveConnect(instancePointer, ndiSource.getSourceName(), ndiSource.getUrlAddress());
+        void fill(int tag, int width, int height, long pts, ByteBuffer payload, ByteBuffer config) {
+            arrival = System.nanoTime();
+            this.tag = tag;
+            this.width = width;
+            this.height = height;
+            this.pts = pts;
+            size = payload.remaining() + (config == null ? 0 : config.remaining());
+            data = copy(data, payload);
+            extra = copy(extra, config);
         }
     }
 
-    /**
-     * @return the name of the source the receiver is connected to now, also when a controller connected it, or null
-     *         if it is not connected to one
-     */
-    @Nullable
-    public String getSourceName() {
-        return receiveGetSourceName(instancePointer);
+    static final class Queue {
+        final ArrayBlockingQueue<Packet> ready, free;
+        final AtomicLong dropped = new AtomicLong();
+        private final AtomicLong used = new AtomicLong();
+        private final long budget, slotLimit;
+        Queue(int capacity, long budget) {
+            this.budget = budget;
+            slotLimit = budget / (capacity + 2);
+            ready = new ArrayBlockingQueue<>(capacity);
+            free = new ArrayBlockingQueue<>(capacity + 2);
+            for (int i = 0; i < capacity + 2; i++) free.add(new Packet());
+        }
+        boolean full(int bytes) {
+            return ready.remainingCapacity() == 0 || used.get() + bytes > budget;
+        }
+
+        void enqueue(Packet p) {
+            used.addAndGet(p.size);
+            ready.add(p);
+        }
+
+        void recycle(Packet p) {
+            used.addAndGet(-p.size);
+            // Do not permanently grow every pooled slot to the largest keyframe.
+            if (p.data.capacity() > slotLimit) p.data = null;
+            if (p.extra != null && p.extra.capacity() > 65536) p.extra = null;
+            free.add(p);
+        }
+
+        void clear() {
+            Packet p;
+            while ((p = ready.poll()) != null) {
+                recycle(p);
+                dropped.incrementAndGet();
+            }
+        }
     }
 
-    public NdiTally captureTally(int timeoutMs) {
-        return receiveCaptureTally(instancePointer, timeoutMs);
+    // Cover a 500 ms audio delay at 60 fps with room for decoder startup.
+    final Queue video = new Queue(40, 64L << 20);
+    final Queue audio = new Queue(32, 4L << 20);
+    final AtomicBoolean request = new AtomicBoolean();
+    volatile boolean stopped, enabled, connected;
+    volatile long frames, bytes, requests;
+    volatile int tally;
+    private boolean needKey = true;
+    private long lastRequest;
+
+    native void capture(String host, int port);
+
+    private int control() {
+        if (stopped) return -1;
+        connected = true;
+        if (request.get() && System.nanoTime() - lastRequest > 500_000_000L) {
+            request.set(false);
+            lastRequest = System.nanoTime();
+            requests++;
+            return 1;
+        }
+        return 0;
     }
 
-    /**
-     * Fills {@code counts} with the frames received since connecting: video, dropped video, audio and dropped audio.
-     */
-    public void getPerformance(long[] counts) {
-        receiveGetPerformance(instancePointer, counts);
+    void video(int tag, int w, int h, int n, int d, int flags, long pts, long dts, long timecode,
+            ByteBuffer data, ByteBuffer extra) {
+        frames++;
+        bytes += data.remaining();
+        if (stopped || w <= 0 || h <= 0 || w > 8192 || h > 16384 || data.remaining() > 32 * 1024 * 1024) return;
+        if (video.full(data.remaining() + (extra == null ? 0 : extra.remaining()))) {
+            video.clear();
+            needKey = true;
+        }
+        if (needKey && (flags & 3) == 2) {
+            video.dropped.incrementAndGet();
+            request.set(true);
+            return;
+        }
+        needKey = false;
+        Packet p = video.free.remove();
+        p.fill(tag, w, h, pts, data, extra);
+        p.fps = d > 0 ? (float)n / d : 0;
+        p.flags = flags;
+        p.dts = dts;
+        p.timecode = timecode;
+        video.enqueue(p);
     }
 
-    public int getConnectionCount() {
-        return receiveGetConnectionCount(instancePointer);
+    private void audio(int tag, int rate, int channels, long pts, ByteBuffer data, ByteBuffer extra) {
+        if (!enabled || stopped || channels < 1 || channels > 16 || rate < 1) return;
+        int size = data.remaining() + (extra == null ? 0 : extra.remaining());
+        if (size > 1024 * 1024) return;
+        if (audio.full(size)) audio.clear();
+        Packet p = audio.free.remove();
+        p.fill(tag, rate, channels, pts, data, extra);
+        audio.enqueue(p);
     }
 
-    public void close() {
-        receiveDestroy(instancePointer);
+    private void tally(boolean program, boolean preview) {
+        tally = (program ? 1 : 0) | (preview ? 2 : 0);
     }
-
-    @Override
-    void freeVideo(NdiVideoFrame videoFrame) {
-        // video is only captured through NdiFrameSync
-    }
-
-    private static native long receiveCreate(int bandwidth, String name);
-
-    private static native String receiveGetSourceName(long receiverPtr);
-
-    private static native void receiveConnect(long receiverPtr, String name, String urlAddress);
-
-    private static native void receiveDestroy(long instancePointer);
-
-    private static native NdiTally receiveCaptureTally(long receiverPtr, int timeoutMs);
-
-    private static native void receiveGetPerformance(long receiverPtr, long[] counts);
-
-    private static native int receiveGetConnectionCount(long receiverPtr);
 }

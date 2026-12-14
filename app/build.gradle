@@ -25,14 +25,6 @@ android {
         buildConfig true
     }
 
-    sourceSets {
-        main {
-            // The libs directory contains prebuilt libraries that are used by the
-            // app's library defined in CMakeLists.txt via an IMPORTED target.
-            jniLibs.srcDirs = ['libs']
-        }
-    }
-
     defaultConfig {
         applicationId "de.daubli.feedwatch"
         minSdk 25
@@ -45,8 +37,9 @@ android {
 
         externalNativeBuild {
             cmake {
+                if (project.hasProperty("libnoideaDir")) arguments "-DLIBNOIDEA_DIR=" + rootProject.file(project.property("libnoideaDir"))
                 cppFlags "-std=c++17"
-                // required by the Oboe prefab package; libndi links its own C++ runtime statically
+                // required by the Oboe prefab package
                 // flexible page sizes align libndi-wrapper.so to 16 KB for devices with 16 KB pages (Android 17)
                 arguments "-DANDROID_STL=c++_shared", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
             }
@@ -64,6 +57,8 @@ android {
 
     packaging {
         jniLibs {
+            // Old checkouts can still contain ignored SDK binaries.
+            excludes += ["**/libndi.so"]
             // Compressed libraries are extracted on install, so only their LOAD segments need 16 KB alignment,
             // and the APK stays a third of the size
             useLegacyPackaging = true

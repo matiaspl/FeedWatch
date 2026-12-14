@@ -82,6 +82,18 @@ public class GLVideoRenderer implements GLSurfaceView.Renderer {
 
     // the frame in the texture, drawn again when a render is requested without a new frame (GL thread only)
     private FourCCType drawnType;
+    private DecoderSurface external;
+    private boolean drawingExternal;
+    private int externalProgram;
+
+    void setDecoderSurface(DecoderSurface next) {
+        if (external != null) external.release(false);
+        external = next;
+        drawingExternal = false;
+        drawnType = null;
+        convertedUpload = -1;
+        discardPendingFrame();
+    }
 
     private int drawnWidth;
 
@@ -249,6 +261,9 @@ public class GLVideoRenderer implements GLSurfaceView.Renderer {
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        if (external != null) external.release(true);
+        drawingExternal = false;
+        externalProgram = 0;
         // a new surface has a new, empty texture
         drawnType = null;
         texW = -1;
@@ -343,14 +358,23 @@ public class GLVideoRenderer implements GLSurfaceView.Renderer {
             }
         }
 
+        if (external != null && external.latch()) {
+            drawingExternal = true;
+            drawnWidth = frameWidth = external.width;
+            drawnHeight = frameHeight = external.height;
+            drawnType = FourCCType.RGBA;
+            uploadCount++;
+            setVideoRect(updateVerticesAndGetVideoRect(surfaceWidth, surfaceHeight, frameWidth, frameHeight));
+        }
         if (frame == null) {
             // an overlay changed: the caller cleared the target, so the last frame has to be drawn again
             if (drawnType != null) {
-                draw(drawnType, drawnWidth, drawnHeight, vertexBuffer, false);
+                draw(drawnType, drawnWidth, drawnHeight, vertexBuffer, false, true);
             }
             return;
         }
 
+        drawingExternal = false;
         uploadFrame(frame, type, w, h, lineStride);
         uploadCount++;
         if (consumedCallback != null) {
@@ -359,7 +383,7 @@ public class GLVideoRenderer implements GLSurfaceView.Renderer {
         drawnType = type;
         drawnWidth = w;
         drawnHeight = h;
-        draw(type, w, h, vertexBuffer, false);
+        draw(type, w, h, vertexBuffer, false, true);
     }
 
     /**
@@ -394,7 +418,7 @@ public class GLVideoRenderer implements GLSurfaceView.Renderer {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, frameFramebuffer);
         GLES20.glViewport(0, 0, width, height);
         GLES20.glDisable(GLES20.GL_BLEND);
-        draw(drawnType, drawnWidth, drawnHeight, fullVertexBuffer, divisor > 1);
+        draw(drawnType, drawnWidth, drawnHeight, fullVertexBuffer, divisor > 1, false);
         convertedUpload = uploadCount;
     }
 
@@ -510,14 +534,52 @@ public class GLVideoRenderer implements GLSurfaceView.Renderer {
     }
 
     /** meanOfPair: for a frame drawn at half its width or less, UYVY takes the mean luma of a pixel pair */
-    private void draw(FourCCType type, int frameW, int frameH, FloatBuffer vertices, boolean meanOfPair) {
+    private void draw(FourCCType type, int frameW, int frameH, FloatBuffer vertices, boolean meanOfPair,
+                      boolean compositeAlpha) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
         // Bind texture unit 0 (samplers set to 0). Binding is cheap; do it explicitly.
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId);
 
-        switch (type) {
+        if (drawingExternal) {
+            // SurfaceTexture uses bottom-left coordinates. FeedWatch's CPU rows start at the top.
+            if (externalProgram == 0) {
+                externalProgram = createProgram(VERTEX_SHADER,
+                        "#extension GL_OES_EGL_image_external : require\n" +
+                        "precision highp float; varying vec2 vTexCoord; uniform samplerExternalOES image;" +
+                        "uniform mat4 transform; uniform bool hasAlpha, fullRange, compositeAlpha;" +
+                        "uniform float halfTexelY;" +
+                        "vec4 sampleFrame(vec2 uv){" +
+                        "return texture2D(image,(transform*vec4(uv,0.0,1.0)).xy); }" +
+                        "void main(){ vec2 uv=vec2(vTexCoord.x,1.0-vTexCoord.y);" +
+                        "if (!hasAlpha) { gl_FragColor=sampleFrame(uv); return; }" +
+                        "uv.y=clamp(0.5+uv.y*0.5,0.5+halfTexelY,1.0-halfTexelY);" +
+                        "vec3 color=sampleFrame(uv).rgb;" +
+                        "vec3 mask=sampleFrame(uv-vec2(0.0,0.5)).rgb;" +
+                        "float alpha=dot(mask,vec3(0.2126,0.7152,0.0722));" +
+                        // SurfaceTexture expands limited-range YUV to RGB. Recover the
+                        // original luma code where possible, keeping black/white endpoints.
+                        "if (!fullRange && alpha>0.001 && alpha<0.999)" +
+                        "alpha=(alpha*219.0+16.0)/255.0;" +
+                        "if (compositeAlpha) {" +
+                        "vec2 tile=floor(gl_FragCoord.xy/16.0);" +
+                        "vec3 checker=vec3(mix(0.25,0.40,mod(tile.x+tile.y,2.0)));" +
+                        "gl_FragColor=vec4(mix(checker,color,alpha),1.0);" +
+                        "} else { gl_FragColor=vec4(color,alpha); } }");
+            }
+            int program = externalProgram;
+            GLES20.glUseProgram(program);
+            external.bind();
+            setCommonAttribs(GLES20.glGetAttribLocation(program, "aPosition"),
+                    GLES20.glGetAttribLocation(program, "aTexCoord"), vertices);
+            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "transform"), 1, false, external.matrix, 0);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "hasAlpha"), external.alpha ? 1 : 0);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "fullRange"), external.fullColorRange ? 1 : 0);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "compositeAlpha"), compositeAlpha ? 1 : 0);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "halfTexelY"), .25f / external.height);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "image"), 0);
+        } else switch (type) {
             case RGBA:
                 GLES20.glUseProgram(programRgba);
                 setCommonAttribs(posLocRgba, texLocRgba, vertices);

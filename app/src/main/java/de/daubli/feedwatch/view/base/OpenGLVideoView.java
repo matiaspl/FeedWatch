@@ -98,6 +98,11 @@ public class OpenGLVideoView extends GLSurfaceView {
         return discarded.await(timeoutMillis, TimeUnit.MILLISECONDS);
     }
 
+    public void setDecoderSurface(@Nullable DecoderSurface target) {
+        queueEvent(() -> videoRenderer.setDecoderSurface(target));
+        requestRender();
+    }
+
     public Rect getVideoRect() {
         return videoRenderer.getVideoRect();
     }

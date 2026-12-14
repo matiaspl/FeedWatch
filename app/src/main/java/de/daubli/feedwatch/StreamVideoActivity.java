@@ -1285,8 +1285,7 @@ public class StreamVideoActivity extends AppCompatActivity {
 
         // tally only exists for NDI sources
         viewBinding.tallyChip.setVisibility(isUvc ? View.GONE : View.VISIBLE);
-        viewBinding.lowBandwidthChip.setVisibility(
-                !isUvc && new SettingsStore().isLowBandwidthModeEnabled() ? View.VISIBLE : View.GONE);
+        viewBinding.lowBandwidthChip.setVisibility(View.GONE);
 
         if (isUvc) {
             viewBinding.resolutionChip.setOnClickListener(view -> {
@@ -1772,38 +1771,6 @@ public class StreamVideoActivity extends AppCompatActivity {
                 runner = null;
             }
         }
-    }
-
-    /**
-     * @return true while the stream is on screen, or plays its audio with the screen off
-     */
-    boolean isShowingStream() {
-        return playingInBackground || getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED);
-    }
-
-    /**
-     * Called on the main thread when a controller connected the advertised NDI receiver to another source, or with
-     * null when it disconnected it.
-     */
-    void onRemoteSource(@Nullable String sourceName) {
-        if (sourceName == null) {
-            // a USB source does not use the receiver
-            if (videoSource instanceof NdiSource) {
-                closeVideoActivity();
-            }
-            return;
-        }
-        NdiSource source = new NdiSource(sourceName, null);
-        if (!(videoSource instanceof NdiSource)) {
-            // the NDI source replaces the USB one
-            finish();
-            MainActivity.openRemoteSource(this, source);
-            return;
-        }
-        if (sourceName.equals(videoSource.getSourceName())) {
-            return;
-        }
-        switchNdiSource(source);
     }
 
     /**
