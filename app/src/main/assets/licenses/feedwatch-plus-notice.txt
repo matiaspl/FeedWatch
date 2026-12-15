@@ -1,0 +1,18 @@
+FeedWatch+ is an independent fork of FeedWatch by daubli and contributors.
+Original project and source history: https://github.com/daubli/FeedWatch
+Fork source and changes: https://github.com/matiaspl/FeedWatch
+Application source license: Apache License, Version 2.0.
+
+The fork changes the Android application identity and branding and replaces the
+original NDI receive implementation with libnoidea, FFmpeg and Android MediaCodec.
+It includes changes to network discovery, playback and alpha preview.
+
+libnoidea and FFmpeg are under LGPL 2.1 or later. Their license text is bundled
+with this application. The fork README and build files identify their sources
+and build configuration. The bundled UVCAndroid library and its dependencies
+are documented in app/libs/README.md in the fork source.
+
+NDI is a registered trademark of Vizrt NDI AB.
+
+libvmx is distributed under the MIT license. Its license and copyright notice
+are bundled in libvmx-MIT.txt. Source: https://github.com/openmediatransport/libvmx

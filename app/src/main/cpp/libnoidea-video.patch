@@ -1,0 +1,31 @@
+--- recv-android.c
++++ recv-android.c
+@@ -369,4 +369,10 @@
+ 
+     return ictx;
++}
++
++int noidea_android_enable_speedhq_rows(noidea_recv_ctx_t ctx) {
++    internal_recv_ctx_t *ictx = ctx;
++    const char *streams = "<ndi_enabled_streams video=\"true\" audio=\"true\" text=\"true\" shq_skip_block=\"true\" shq_short_dc=\"false\"/>";
++    return meta_set(&ictx->meta[3], streams, strlen(streams));
+ }
+ 
+@@ -784,4 +784,17 @@
+     video->timecode = GetQWLE(header, 48);
+ 
++    /* A field carries half the picture height. Check both the field marker
++     * and display aspect ratio so progressive frames keep their coded size. */
++    uint32_t field = GetDWLE(header, 24);
++    if ((video->fourcc & 0x00ffffff) == (NDI_FOURCC_SHQ2 & 0x00ffffff) &&
++        (field == 1 || field == 2) && video->width && video->height) {
++        uint32_t aspect_bits = GetDWLE(header, 20);
++        float aspect;
++        memcpy(&aspect, &aspect_bits, sizeof(aspect));
++        double field_aspect = (double)video->width / (2.0 * video->height);
++        if (aspect >= field_aspect * 0.98 && aspect <= field_aspect * 1.02)
++            video->flags |= 1U << (7 + field); /* FeedWatch top/bottom field flags */
++    }
++
+     if (video->fourcc != wire_fourcc)
+         video->flags |= NDI_VIDEO_FLAG_PREVIEW;

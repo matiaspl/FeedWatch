@@ -1,3 +1,4 @@
+// Modified for FeedWatch+ by the matiaspl fork (application and package identity).
 #include <jni.h>
 #include <android/log.h>
 #include <poll.h>
@@ -6,8 +7,10 @@
 #include <string>
 #include <cerrno>
 #include <unistd.h>
+#include "speedhq-rows.h"
 extern "C" {
 #include <noidea/recv.h>
+int noidea_android_enable_speedhq_rows(noidea_recv_ctx_t ctx);
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 }
@@ -17,7 +20,7 @@ namespace {
 struct Capture {
     JNIEnv *env;
     jobject sink;
-    jmethodID video, audio, tally;
+    jmethodID video, audio, tally, routing;
 
     jobject bytes(uint8_t *p, size_t n) {
         return p && n ? env->NewDirectByteBuffer(p, n) : nullptr;
@@ -46,7 +49,9 @@ int deliver(noidea_packet_t *packet, void *opaque) {
     } else if (packet->type == NDI_DATA_METADATA) {
         auto &m = *static_cast<noidea_packet_metadata_t *>(packet->packet);
         std::string xml(m.data, m.size);
-        if (xml.find("<ndi_tally_echo") != std::string::npos)
+        if (xml.compare(0, 12, "<ndi_routing") == 0)
+            env->CallVoidMethod(c.sink, c.routing, c.bytes(reinterpret_cast<uint8_t *>(m.data), m.size));
+        else if (xml.find("<ndi_tally_echo") != std::string::npos)
             env->CallVoidMethod(c.sink, c.tally, xml.find("on_program=\"true\"") != std::string::npos,
                 xml.find("on_preview=\"true\"") != std::string::npos);
     }
@@ -63,6 +68,7 @@ struct SpeedHQ {
     AVPacket *packet = av_packet_alloc();
     SwsContext *scale = nullptr;
     unsigned failures = 0;
+    std::vector<uint8_t> classicPacket;
     ~SpeedHQ() {
         avcodec_free_context(&codec);
         av_frame_free(&frame);
@@ -73,12 +79,13 @@ struct SpeedHQ {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_de_daubli_feedwatch_ndi_NdiReceiver_capture(JNIEnv *env, jobject self, jstring address, jint port) {
+Java_pl_matiaspl_feedwatchplus_ndi_NdiReceiver_capture(JNIEnv *env, jobject self, jstring address, jint port, jboolean speedHqRows) {
     jclass cls = env->GetObjectClass(self);
     Capture c{env, self,
         env->GetMethodID(cls,"video","(IIIIIIJJJLjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V"),
         env->GetMethodID(cls,"audio","(IIIJLjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V"),
-        env->GetMethodID(cls,"tally","(ZZ)V")};
+        env->GetMethodID(cls,"tally","(ZZ)V"),
+        env->GetMethodID(cls,"routing","(Ljava/nio/ByteBuffer;)V")};
     auto control = env->GetMethodID(cls,"control","()I");
     if (env->ExceptionCheck()) return;
     auto host = env->GetStringUTFChars(address, nullptr);
@@ -86,13 +93,14 @@ Java_de_daubli_feedwatch_ndi_NdiReceiver_capture(JNIEnv *env, jobject self, jstr
     noidea_opts opts{host, (uint16_t)port, NDI_TALLY_NONE};
     auto ctx = noidea_recv_create(&opts, deliver, &c, 0);
     const char *stage = "connect";
-    if (ctx && noidea_recv_connect(ctx) == 0) {
+    if (ctx && (!speedHqRows || noidea_android_enable_speedhq_rows(ctx) == 0)
+            && noidea_recv_connect(ctx) == 0) {
         stage = "handshake";
         pollfd fd{noidea_recv_get_socket_fd(ctx), POLLIN, 0};
         timeval timeout{2, 0};
         setsockopt(fd.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(fd.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        if (noidea_recv_send_metadata(ctx) == 0) {
+        if (noidea_recv_send_handshake(ctx) == 0) {
             int partial = 0;
             while (!env->ExceptionCheck()) {
                 int action = env->CallIntMethod(self, control);
@@ -143,7 +151,7 @@ Java_de_daubli_feedwatch_ndi_NdiReceiver_capture(JNIEnv *env, jobject self, jstr
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_de_daubli_feedwatch_ndi_SpeedHQ_open(JNIEnv *, jclass, jint tag, jint w, jint h) {
+Java_pl_matiaspl_feedwatchplus_ndi_SpeedHQ_open(JNIEnv *, jclass, jint tag, jint w, jint h) {
     auto s = new SpeedHQ;
     auto decoder = avcodec_find_decoder(AV_CODEC_ID_SPEEDHQ);
     s->codec = avcodec_alloc_context3(decoder);
@@ -160,11 +168,29 @@ Java_de_daubli_feedwatch_ndi_SpeedHQ_open(JNIEnv *, jclass, jint tag, jint w, ji
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_de_daubli_feedwatch_ndi_SpeedHQ_decode(JNIEnv *env, jclass, jlong handle, jobject input, jint size, jobject output) {
+Java_pl_matiaspl_feedwatchplus_ndi_SpeedHQ_decode(JNIEnv *env, jclass, jlong handle, jobject input, jint size, jint field, jobject output) {
     auto &s = *reinterpret_cast<SpeedHQ *>(handle);
     av_packet_unref(s.packet);
-    if (size <= 0 || size > env->GetDirectBufferCapacity(input) || av_new_packet(s.packet, size) < 0) return false;
-    memcpy(s.packet->data, env->GetDirectBufferAddress(input), size);
+    if (size <= 0 || size > env->GetDirectBufferCapacity(input)) return false;
+    const auto *encoded = static_cast<const uint8_t *>(env->GetDirectBufferAddress(input));
+    if (encoded[0] & 0x80) {
+        if (s.codec->codec_tag != NDI_FOURCC_SHQ2 ||
+            !unpackSpeedHqRows(encoded, size, s.codec->width, s.codec->height, s.classicPacket))
+            return false;
+        encoded = s.classicPacket.data();
+        size = static_cast<int>(s.classicPacket.size());
+    }
+    if (av_new_packet(s.packet, size) < 0) return false;
+    memcpy(s.packet->data, encoded, size);
+    if (size >= 4) {
+        uint8_t *header = s.packet->data;
+        int secondField = header[1] | (header[2] << 8) | (header[3] << 16);
+        // Some NDI senders point one past a single field. FFmpeg uses an overlapping field.
+        if (secondField == size) {
+            header[1] = 4;
+            header[2] = header[3] = 0;
+        }
+    }
     int result = avcodec_send_packet(s.codec, s.packet);
     if (result >= 0) result = avcodec_receive_frame(s.codec, s.frame);
     if (result < 0) {
@@ -179,15 +205,26 @@ Java_de_daubli_feedwatch_ndi_SpeedHQ_decode(JNIEnv *env, jclass, jlong handle, j
     }
     s.failures = 0;
     auto f = s.frame;
-    if (2LL * f->width * f->height > env->GetDirectBufferCapacity(output)) return false;
+    const int row = 2 * f->width;
+    const int outputHeight = field == 0 ? f->height : 2 * f->height;
+    if (1LL * row * outputHeight > env->GetDirectBufferCapacity(output)) return false;
     s.scale = sws_getCachedContext(s.scale, f->width, f->height, (AVPixelFormat)f->format,
         f->width, f->height, AV_PIX_FMT_UYVY422, SWS_BILINEAR, nullptr, nullptr, nullptr);
-    uint8_t *dst[] = {static_cast<uint8_t *>(env->GetDirectBufferAddress(output)), nullptr, nullptr, nullptr};
-    int stride[] = {2 * f->width, 0, 0, 0};
-    return s.scale && sws_scale(s.scale, f->data, f->linesize, 0, f->height, dst, stride) == f->height;
+    auto pixels = static_cast<uint8_t *>(env->GetDirectBufferAddress(output));
+    const int parity = field == 2 ? 1 : 0;
+    uint8_t *dst[] = {pixels + parity * row, nullptr, nullptr, nullptr};
+    int stride[] = {field == 0 ? row : 2 * row, 0, 0, 0};
+    if (!s.scale || sws_scale(s.scale, f->data, f->linesize, 0, f->height, dst, stride) != f->height)
+        return false;
+    if (field != 0) {
+        // Bob: present each field at full height, filling lines of the opposite parity.
+        for (int y = 0; y < outputHeight; y += 2)
+            memcpy(pixels + (y + 1 - parity) * row, pixels + (y + parity) * row, row);
+    }
+    return true;
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_de_daubli_feedwatch_ndi_SpeedHQ_close(JNIEnv *, jclass, jlong handle) {
+Java_pl_matiaspl_feedwatchplus_ndi_SpeedHQ_close(JNIEnv *, jclass, jlong handle) {
     delete reinterpret_cast<SpeedHQ *>(handle);
 }

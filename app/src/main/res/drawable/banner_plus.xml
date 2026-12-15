@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FeedWatch+ branding for the independent fork. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/banner" />
+    <item
+        android:width="8dp"
+        android:height="8dp"
+        android:right="5dp"
+        android:gravity="right|center_vertical"
+        android:drawable="@drawable/banner_plus_mark" />
+</layer-list>

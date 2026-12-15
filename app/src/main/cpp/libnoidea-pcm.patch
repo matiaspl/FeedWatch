@@ -1,0 +1,43 @@
+--- recv-android.c
++++ recv-android.c
+@@ -898,6 +898,7 @@
+     }
+ 
+-    if (audio->num_channels >= NDI_NUM_DATA_POINTERS) {
+-        fprintf(stderr, "Too many channels\n");
++    if (audio->num_channels == 0 || audio->num_channels > NDI_NUM_DATA_POINTERS ||
++        audio->num_samples == 0 || audio->num_samples > 65536) {
++        fprintf(stderr, "Invalid PCM dimensions\n");
+         ret = -1;
+         goto cleanup_audio_capture;
+@@ -925,4 +926,9 @@
+         bps = sizeof(float);
+         scale_factors_size = audio->num_channels * sizeof(float);
++        if (data_len < scale_factors_size) {
++            fprintf(stderr, "Missing float PCM channel gains\n");
++            ret = -1;
++            goto cleanup_audio_capture;
++        }
+         for (uint32_t i = 0; i < audio->num_channels; i++) {
+             uint32_t tmp = GetDWLE(data, 0);
+@@ -939,16 +945,13 @@
+     }
+ 
+-    size_t required_data_len = audio->num_channels * audio->num_samples * sizeof(int16_t);
+-    if (data_len - scale_factors_size < required_data_len ) {
++    /* Float PCM omits samples for channels with a zero gain, including silence. */
++    uint64_t required_data_len = (uint64_t)num_nonzero_channels * audio->num_samples * sizeof(int16_t);
++    if (data_len - scale_factors_size < required_data_len) {
+         fprintf(stderr, "Received audio data length is less than required\n");
+         ret = -1;
+         goto cleanup_audio_capture;
+     }
+-
+-    if (num_nonzero_channels == 0) {
+-        fprintf(stderr, "No non-zero audio channels found\n");
+-        ret = -1;
++    if (audio->fourcc != NDI_FOURCC_FOWT && audio->fourcc != NDI_FOURCC_SOWT)
+         goto cleanup_audio_capture;
+-    }
+ 
+     for (uint32_t i = 0; i < audio->num_channels; i++) {

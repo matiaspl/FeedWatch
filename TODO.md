@@ -38,4 +38,4 @@ The UI omits unavailable controls. Existing preferences are retained.
 ## Motorola edge 20 pro, 14 December 2026
 
 - [x] Verified full-bandwidth SHQ2 over an ADB reverse tunnel with the Mac Test Patterns sender and a separate moving-bar source. The static 1920×1080 frame was submitted once with zero drops. PixelCopy confirmed a nonblank GL surface and changing pixel values during motion.
-- [ ] Verify sustained playback and audio over Wi-Fi. Test Patterns can retain an incompatible cached still until the pattern changes. The phone test saw audio underruns.
+- [ ] Verify sustained playback and audio over Wi-Fi. The earlier phone test saw audio underruns.

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified for FeedWatch+ by the matiaspl fork (application and package identity). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
 		  xmlns:tools="http://schemas.android.com/tools">
 	<!-- not required, so it also installs on Android TV: NDI works without USB and touch -->
@@ -21,15 +22,15 @@
 	<application
 			android:allowBackup="true"
 			android:icon="@mipmap/ic_launcher"
-			android:banner="@drawable/banner"
+			android:banner="@drawable/banner_plus"
 			android:label="@string/app_name"
 			android:roundIcon="@mipmap/ic_launcher_round"
 			android:supportsRtl="true"
-			android:name="de.daubli.feedwatch.FeedWatchApplication"
+			android:name="pl.matiaspl.feedwatchplus.FeedWatchApplication"
 			android:largeHeap="true"
 			android:hardwareAccelerated="true">
 		<activity
-				android:name="de.daubli.feedwatch.MainActivity"
+				android:name="pl.matiaspl.feedwatchplus.MainActivity"
 				android:exported="true"
 				android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
 				android:launchMode="singleTop"
@@ -49,11 +50,11 @@
 			<layout android:minWidth="160dp" android:minHeight="90dp"/>
 		</activity>
 		<activity
-				android:name="de.daubli.feedwatch.StreamVideoActivity"
+				android:name="pl.matiaspl.feedwatchplus.StreamVideoActivity"
 				android:screenOrientation="landscape"
 				android:exported="true"
 				android:launchMode="singleTask"
-				android:taskAffinity="de.daubli.feedwatch.stream"
+				android:taskAffinity="pl.matiaspl.feedwatchplus.stream"
 				android:autoRemoveFromRecents="true"
 				android:supportsPictureInPicture="true"
 				android:resizeableActivity="true"
@@ -65,17 +66,17 @@
 			<layout android:minWidth="160dp" android:minHeight="90dp"/>
 		</activity>
 		<activity
-				android:name="de.daubli.feedwatch.SettingsActivity"
+				android:name="pl.matiaspl.feedwatchplus.SettingsActivity"
 				android:exported="true"
 				android:theme="@style/Theme.FeedWatch"
 		/>
 		<activity
-				android:name="de.daubli.feedwatch.AboutActivity"
+				android:name="pl.matiaspl.feedwatchplus.AboutActivity"
 				android:exported="true"
 				android:theme="@style/Theme.FeedWatch"
 		/>
 		<service
-				android:name="de.daubli.feedwatch.AudioPlaybackService"
+				android:name="pl.matiaspl.feedwatchplus.AudioPlaybackService"
 				android:exported="false"
 				android:foregroundServiceType="mediaPlayback"
 		/>

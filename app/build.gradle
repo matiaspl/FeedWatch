@@ -1,3 +1,4 @@
+// Modified for FeedWatch+ by the matiaspl fork (application and package identity).
 plugins {
     id 'com.android.application'
 }
@@ -14,7 +15,7 @@ def gitCommit() {
 }
 
 android {
-    namespace "de.daubli.feedwatch"
+    namespace "pl.matiaspl.feedwatchplus"
     compileSdk 36
 
     buildFeatures {
@@ -26,7 +27,7 @@ android {
     }
 
     defaultConfig {
-        applicationId "de.daubli.feedwatch"
+        applicationId "pl.matiaspl.feedwatchplus"
         minSdk 25
         targetSdk 36
         versionCode 9
@@ -38,6 +39,7 @@ android {
         externalNativeBuild {
             cmake {
                 if (project.hasProperty("libnoideaDir")) arguments "-DLIBNOIDEA_DIR=" + rootProject.file(project.property("libnoideaDir"))
+                if (project.hasProperty("libvmxDir")) arguments "-DLIBVMX_DIR=" + rootProject.file(project.property("libvmxDir"))
                 cppFlags "-std=c++17"
                 // required by the Oboe prefab package
                 // flexible page sizes align libndi-wrapper.so to 16 KB for devices with 16 KB pages (Android 17)

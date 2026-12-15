@@ -1,12 +1,15 @@
-# FeedWatch
+# FeedWatch+
+
+FeedWatch+ is an independent fork of [FeedWatch by daubli](https://github.com/daubli/FeedWatch).
+It uses the Android application ID `pl.matiaspl.feedwatchplus`. Android installs it separately, with its own settings.
 
 Android app to view [NDI®](https://ndi.video/) or UVC (**U**SB **V**ideo **C**lass) feeds on an Android phone, with the
 monitoring tools of a field monitor. The same app also runs on [Android TV](#android-tv), operated with the remote.
 
-- **[Try the live demo](https://feedwatch.daubli.de)**: the app runs right in your browser, with virtual sources and all
+- **[Try the original FeedWatch demo](https://feedwatch.daubli.de)**: the app runs right in your browser, with virtual sources and all
   monitoring tools.
-- **[Download the latest APK](https://github.com/daubli/FeedWatch/releases/latest)** from the releases page. The app
-  runs on Android 7.1 (API level 25) and newer, on phones, tablets and Android TV.
+- See [the fork’s releases page](https://github.com/matiaspl/FeedWatch/releases) for published builds.
+  The app runs on Android 7.1 (API level 25) and newer, including Android TV.
 
 ## Contents
 
@@ -20,6 +23,9 @@ monitoring tools of a field monitor. The same app also runs on [Android TV](#and
 
 ### Sources
 
+- **Open Media Transport (OMT)** on ARM64, with software VMX1 decoding and stereo monitoring of FPA1 audio.
+  Sources appear through local DNS-SD, or can be added in Settings by selecting OMT and entering `host:port`.
+  OMT alpha is displayed over the same checkerboard as HX in the preview.
 - **NDI® High Bandwidth** sources from the network. NDI® can be network-intensive, so a **USB-C Ethernet adapter** is
   strongly recommended.
 - **NDI® HX** H.264 and HEVC access units go directly to Android MediaCodec, with hardware decoding preferred.
@@ -72,7 +78,7 @@ Tap a tool button to turn the tool on or off, long-press it for its settings.
 
 ### Android TV
 
-FeedWatch shows up in the Android TV launcher and works entirely with the D-pad remote, so a TV can serve as a large
+FeedWatch+ shows up in the Android TV launcher and works entirely with the D-pad remote, so a TV can serve as a large
 NDI® monitor.
 
 - **Viewer mode is on by default** on a TV, since it shows the feed rather than being used to set up the shot. Once
@@ -92,7 +98,7 @@ Tested on a Philips TV with Android 12. The APK is the same as for phones; insta
 
 - Java Development Kit (JDK) 17
 - Android SDK Platform 36, NDK 27.3.13750724 and CMake 3.22.1
-- Linux or macOS with Git, curl, shasum, tar with xz support, GNU Make and a POSIX shell
+- Linux or macOS with Git, patch, curl, shasum, tar with xz support, GNU Make and a POSIX shell
 
 ### 1. Set up JDK 17
 
@@ -112,11 +118,11 @@ Install Android SDK Platform 36 and, from the SDK Manager's SDK Tools, NDK 27.3.
 
 ### 3. Check out libnoidea
 
-Run from the FeedWatch directory. Skip cloning if you already have the HX checkout.
+Run from the FeedWatch directory. Skip cloning if you already have a checkout of the fork.
 
 ```sh
-git clone --branch hx-passthrough https://github.com/matiaspl/libnoidea.git ../libnoidea
-git -C ../libnoidea checkout 722efaa35e0ab02b5fb0f08cb18ef6a84f1eec58
+git clone --branch send-support https://github.com/matiaspl/libnoidea.git ../libnoidea
+git -C ../libnoidea checkout abc2b407a3f95dc67e7e1d3782c13293fd4fbd07
 ```
 
 Override the location with `-PlibnoideaDir=/path/to/libnoidea`. The first native build downloads
@@ -124,7 +130,18 @@ Override the location with `-PlibnoideaDir=/path/to/libnoidea`. The first native
 the SpeedHQ decoder and pixel conversion code per ABI under `app/build/speedhq`.
 Remove any legacy SDK files previously copied into `app/src/main/jniLibs`.
 
-### 4. Build
+### 4. Check out libvmx
+
+OMT on ARM64 uses the upstream MIT licensed libvmx NEON decoder. From the project directory:
+
+```sh
+git clone https://github.com/openmediatransport/libvmx.git ../libvmx
+git -C ../libvmx checkout 31724bb96530325a989bc157c8e07538d6f1c4db
+```
+
+Override the checkout with `-PlibvmxDir=/path/to/libvmx`.
+
+### 5. Build
 
 ```sh
 ./gradlew assembleDebug
@@ -132,16 +149,30 @@ Remove any legacy SDK files previously copied into `app/src/main/jniLibs`.
 
 The APK is written to `app/build/outputs/apk/debug/`.
 
-### 5. Exercise the receiver on an emulator
+### 6. Exercise the receiver on an emulator
 
 Run `python3 tools/ndi-loopback.py` on the host. This requires a C compiler and a host FFmpeg
-with libx264, libx265 and SpeedHQ encoding. Add `10.0.2.2:15963` to FeedWatch on the Android
+with libx264, libx265 and SpeedHQ encoding. Add `10.0.2.2:15963` to FeedWatch+ on the Android
 emulator, then open the source. It cycles through H.264, HEVC, SHQ0 and SHQ2 with silent PCM.
 After each cycle the sender closes the connection to exercise automatic reconnection.
 
 For a 30-minute test, run `python3 tools/ndi-loopback.py --codecs H264 --seconds 1800`.
 Use `adb logcat -s FeedWatch NdiAudioPlayer` for periodic frame and audio counters.
 The emulator cannot establish physical decoder performance or compatibility with commercial senders.
+
+To exercise OMT on an ARM64 Android device over USB, build libvmx for the host
+using its upstream build script, then run:
+
+```sh
+python3 tools/omt-loopback.py --libvmx /path/to/host/libvmx.dylib
+adb reverse tcp:16400 tcp:16400
+```
+
+In Settings, select OMT and add `127.0.0.1:16400`. The stream shows a moving bar with a
+stereo tone. Use `--alpha straight` or `--alpha premultiplied` to send opaque,
+translucent and transparent regions over the checkerboard. Remove the forward
+with `adb reverse --remove tcp:16400` after the test.
+
 
 ## FAQ
 
@@ -150,11 +181,10 @@ The emulator cannot establish physical decoder performance or compatibility with
 HX playback is experimental. The decoder name and HW/SW selection appear in stream statistics.
 Actual support depends on the Android codec and sender format.
 
-### Why do I hear audio before a Test Patterns picture appears?
+### Why can Test Patterns start with audio before the picture?
 
-FeedWatch requests classic SpeedHQ because FFmpeg does not support the extended skip-block and short-DC modes.
-A static sender may have cached a frame in the extended format. Change the pattern once while connected
-to send a fresh frame. The loopback test checks the negotiated coding modes.
+FeedWatch+ first requests classic SpeedHQ. If the sender starts with audio and holds its cached SHQ2 picture
+in the extended row format, FeedWatch+ retries with row support and shows that picture automatically.
 
 ### Do I need Ethernet, or does Wi-Fi work?
 
@@ -184,6 +214,6 @@ Another app that opens USB cameras when they are attached can hold the card. Clo
 
 The Android build includes [libnoidea](https://github.com/matiaspl/libnoidea) and [FFmpeg](https://ffmpeg.org/), both under LGPL 2.1 or later. See the pinned sources and build instructions above.
 
-This project is licensed under the Apache License 2.0. See the included [LICENSE](LICENSE) file.
+This project is licensed under the Apache License 2.0. See [LICENSE](LICENSE) and the [fork and dependency notices](app/src/main/assets/licenses/feedwatch-plus-notice.txt).
 
 NDI® is a registered trademark of Vizrt NDI AB. Visit [ndi.video](https://ndi.video/) for details.

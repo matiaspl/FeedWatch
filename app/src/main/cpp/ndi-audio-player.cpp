@@ -1,3 +1,4 @@
+// Modified for FeedWatch+ by the matiaspl fork (application and package identity).
 #include <jni.h>
 
 #include <android/log.h>
@@ -624,7 +625,7 @@ private:
 
 extern "C" {
     JNIEXPORT jlong JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_create(JNIEnv *env, jclass jClazz, jstring jName) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_create(JNIEnv *env, jclass jClazz, jstring jName) {
         const char *name = jName ? env->GetStringUTFChars(jName, nullptr) : nullptr;
         auto *player = new AudioPlayer(name);
         if (name) env->ReleaseStringUTFChars(jName, name);
@@ -633,32 +634,32 @@ extern "C" {
     }
 
     JNIEXPORT void JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_destroy(JNIEnv *env, jclass jClazz, jlong pPlayer) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_destroy(JNIEnv *env, jclass jClazz, jlong pPlayer) {
         delete reinterpret_cast<AudioPlayer *>(pPlayer);
     }
 
     JNIEXPORT jboolean JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_start(JNIEnv *env, jclass jClazz, jlong pPlayer) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_start(JNIEnv *env, jclass jClazz, jlong pPlayer) {
         return reinterpret_cast<AudioPlayer *>(pPlayer)->start();
     }
 
     JNIEXPORT void JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_stop(JNIEnv *env, jclass jClazz, jlong pPlayer) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_stop(JNIEnv *env, jclass jClazz, jlong pPlayer) {
         reinterpret_cast<AudioPlayer *>(pPlayer)->stop();
     }
 
     JNIEXPORT void JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_setGain(JNIEnv *env, jclass jClazz, jlong pPlayer, jfloat gain) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_setGain(JNIEnv *env, jclass jClazz, jlong pPlayer, jfloat gain) {
         reinterpret_cast<AudioPlayer *>(pPlayer)->setGain(gain);
     }
 
     JNIEXPORT void JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_limitBufferForVideo(JNIEnv *env, jclass jClazz, jlong pPlayer) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_limitBufferForVideo(JNIEnv *env, jclass jClazz, jlong pPlayer) {
         reinterpret_cast<AudioPlayer *>(pPlayer)->limitBufferForVideo();
     }
 
     JNIEXPORT void JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_takeLevels(JNIEnv *env, jclass jClazz, jlong pPlayer,
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_takeLevels(JNIEnv *env, jclass jClazz, jlong pPlayer,
             jfloatArray jLevels) {
         float levels[4];
         reinterpret_cast<AudioPlayer *>(pPlayer)->takeLevels(levels);
@@ -666,12 +667,12 @@ extern "C" {
     }
 
     JNIEXPORT jboolean JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_isReceiving(JNIEnv *env, jclass jClazz, jlong pPlayer) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_isReceiving(JNIEnv *env, jclass jClazz, jlong pPlayer) {
         return reinterpret_cast<AudioPlayer *>(pPlayer)->isReceiving();
     }
 
     JNIEXPORT void JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_bufferStats(JNIEnv *env, jclass jClazz, jlong pPlayer,
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_bufferStats(JNIEnv *env, jclass jClazz, jlong pPlayer,
             jlongArray jStats) {
         int64_t targetMs;
         int64_t bufferedMs;
@@ -683,13 +684,13 @@ extern "C" {
     }
 
     JNIEXPORT jlong JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_outputLatencyNanos(JNIEnv *env, jclass jClazz, jlong pPlayer) {
+    Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_outputLatencyNanos(JNIEnv *env, jclass jClazz, jlong pPlayer) {
         return reinterpret_cast<AudioPlayer *>(pPlayer)->outputLatencyNanos();
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_push(JNIEnv *env, jclass, jlong handle, jobject planes, jint count, jint rate) {
+Java_pl_matiaspl_feedwatchplus_ndi_NdiAudioPlayer_push(JNIEnv *env, jclass, jlong handle, jobject planes, jint count, jint rate) {
     auto left = static_cast<float *>(env->GetDirectBufferAddress(planes));
     if (left && count > 0 && count * 8LL <= env->GetDirectBufferCapacity(planes))
         reinterpret_cast<AudioPlayer *>(handle)->push(left, left + count, count, rate);

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified for FeedWatch+ by the matiaspl fork (application and package identity). -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
              xmlns:app="http://schemas.android.com/apk/res-auto"
              xmlns:tools="http://schemas.android.com/tools"
@@ -8,26 +9,26 @@
              android:focusable="false"
              tools:context=".StreamVideoActivity">
 
-    <de.daubli.feedwatch.view.base.OpenGLVideoView
+    <pl.matiaspl.feedwatchplus.view.base.OpenGLVideoView
             android:id="@+id/openGLVideoView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:visibility="invisible"/>
 
-    <de.daubli.feedwatch.view.overlays.framehelper.FramingHelperOverlayView
+    <pl.matiaspl.feedwatchplus.view.overlays.framehelper.FramingHelperOverlayView
             android:id="@+id/framingHelperOverlayView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:visibility="gone"/>
 
-    <de.daubli.feedwatch.view.overlays.tally.TallyOverlayView
+    <pl.matiaspl.feedwatchplus.view.overlays.tally.TallyOverlayView
             android:id="@+id/tallyOverlayView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:visibility="gone"/>
 
     <!-- Places itself, it can be dragged and pinched -->
-    <de.daubli.feedwatch.view.overlays.waveform.WaveformMonitorView
+    <pl.matiaspl.feedwatchplus.view.overlays.waveform.WaveformMonitorView
             android:id="@+id/waveformMonitorView"
             android:layout_width="260dp"
             android:layout_height="156dp"
@@ -35,7 +36,7 @@
             android:visibility="gone"/>
 
     <!-- Places itself, it can be dragged and pinched -->
-    <de.daubli.feedwatch.view.overlays.vectorscope.VectorscopeView
+    <pl.matiaspl.feedwatchplus.view.overlays.vectorscope.VectorscopeView
             android:id="@+id/vectorscopeView"
             android:layout_width="180dp"
             android:layout_height="180dp"
@@ -220,7 +221,7 @@
     </FrameLayout>
 
     <!-- On the place kept in the bottom bar: its levels are centered in the bar below the bar's top padding -->
-    <de.daubli.feedwatch.view.hud.AudioMeterView
+    <pl.matiaspl.feedwatchplus.view.hud.AudioMeterView
             android:id="@+id/audioMeterView"
             android:layout_width="192dp"
             android:layout_height="38dp"
@@ -262,7 +263,7 @@
                 android:visibility="gone"
                 tools:visibility="visible"/>
 
-        <de.daubli.feedwatch.view.hud.LockButton
+        <pl.matiaspl.feedwatchplus.view.hud.LockButton
                 android:id="@+id/lockButton"
                 android:layout_width="44dp"
                 android:layout_height="44dp"
