@@ -42,6 +42,9 @@ import pl.matiaspl.feedwatchplus.view.SystemInsets;
 import pl.matiaspl.feedwatchplus.view.hud.AudioMeterMode;
 import pl.matiaspl.feedwatchplus.view.hud.AudioMeterView;
 import pl.matiaspl.feedwatchplus.view.hud.LockButton;
+import org.json.JSONException;
+import org.json.JSONObject;
+import pl.matiaspl.feedwatchplus.stats.StreamStats;
 import pl.matiaspl.feedwatchplus.view.hud.StreamStatsPopup;
 import pl.matiaspl.feedwatchplus.view.hud.ToolSettingsPopup;
 import pl.matiaspl.feedwatchplus.view.overlays.focusassist.FocusPeakingColor;
@@ -1097,14 +1100,7 @@ public class StreamVideoActivity extends AppCompatActivity {
         showAudioEnabled(store.isAudioEnabled());
         viewBinding.audioButton.setOnClickListener(view -> {
             extendMenuTimeout();
-            SettingsStore settingsStore = new SettingsStore();
-
-            boolean enabled = !settingsStore.isAudioEnabled();
-            settingsStore.setAudioEnabled(enabled);
-            showAudioEnabled(enabled);
-            if (runner != null) {
-                runner.setAudioEnabled(enabled);
-            }
+            setAudioEnabled(!audioEnabled);
         });
         viewBinding.audioButton.setOnLongClickListener(view -> {
             // a USB source's audio has no NDI level, and the viewer mode has no meter
@@ -1306,6 +1302,10 @@ public class StreamVideoActivity extends AppCompatActivity {
      */
     public void onVideoFormat(int width, int height, float frameRate, String format) {
         videoReceived = true;
+        if (viewerMode) {
+            lastFrameRate = frameRate;
+            lastFormat = format;
+        }
         if (width != lastVideoWidth || height != lastVideoHeight) {
             lastVideoWidth = width;
             lastVideoHeight = height;
@@ -1345,6 +1345,8 @@ public class StreamVideoActivity extends AppCompatActivity {
      * Called on the main thread whenever the NDI tally state is received.
      */
     public void onTallyState(boolean onProgram, boolean onPreview) {
+        program = onProgram;
+        preview = onPreview;
         TextView chip = viewBinding.tallyChip;
         if (onProgram) {
             chip.setText(R.string.hud_tally_program);
@@ -1425,6 +1427,61 @@ public class StreamVideoActivity extends AppCompatActivity {
 
     private void initializeCloseButton() {
         viewBinding.closeButton.setOnClickListener(view -> closeVideoActivity());
+    }
+
+    private boolean program, preview;
+
+    void describeStream(JSONObject status) throws JSONException {
+        SettingsStore settings = new SettingsStore();
+        status.put("source", videoSource == null ? JSONObject.NULL : ControlApi.source(videoSource))
+                .put("closing", closing).put("videoReceived", videoReceived).put("audioReceived", audioReceived)
+                .put("width", lastVideoWidth).put("height", lastVideoHeight)
+                .put("fps", lastFrameRate > 0 ? lastFrameRate : JSONObject.NULL)
+                .put("format", lastFormat == null ? JSONObject.NULL : lastFormat)
+                .put("program", program).put("preview", preview).put("audio", audioEnabled)
+                .put("viewerMode", viewerMode).put("zebra", settings.isZebraEnabled())
+                .put("focus", settings.isFocusAssistEnabled()).put("grid", settings.isFramingHelperOverlayEnabled())
+                .put("waveform", settings.isWaveformEnabled()).put("vectorscope", settings.isVectorscopeEnabled());
+        StreamStats stats = new StreamStats();
+        if (runner != null && !closing) runner.collectStats(stats);
+        JSONObject rows = new JSONObject();
+        for (StreamStats.Row row : stats.getRows()) {
+            rows.put(getResources().getResourceEntryName(row.label), row.value);
+        }
+        status.put("stats", rows);
+    }
+
+    boolean playRemote(NdiSource source) {
+        if (closing || !(videoSource instanceof NdiSource)) return false;
+        if (!source.getStableKey().equals(videoSource.getStableKey())) switchNdiSource(source);
+        return true;
+    }
+
+    private void setAudioEnabled(boolean enabled) {
+        new SettingsStore().setAudioEnabled(enabled);
+        showAudioEnabled(enabled);
+        if (runner != null) runner.setAudioEnabled(enabled);
+    }
+
+    boolean control(String path) {
+        if (closing) return false;
+        if (path.equals("/v1/stop")) {
+            closeVideoActivity();
+            return true;
+        }
+        boolean enabled = path.endsWith("/on");
+        String tool = path.split("/")[2];
+        if (viewerMode && !tool.equals("audio")) return false;
+        switch (tool) {
+            case "audio": setAudioEnabled(enabled); break;
+            case "focus": setFocusAssistEnabled(enabled); break;
+            case "grid": setFramingHelperEnabled(enabled); break;
+            case "zebra": setZebraEnabled(enabled); break;
+            case "waveform": setWaveformEnabled(enabled); break;
+            case "vectorscope": setVectorscopeEnabled(enabled); break;
+            default: return false;
+        }
+        return true;
     }
 
     private void closeVideoActivity() {

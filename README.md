@@ -14,6 +14,7 @@ monitoring tools of a field monitor. The same app also runs on [Android TV](#and
 ## Contents
 
 - [Features](#features)
+- [Remote control](#remote-control)
 - [Building from source](#building-from-source)
 - [FAQ](#faq)
 - [Project status](#project-status)
@@ -91,6 +92,58 @@ NDI® monitor.
 - **The audio meter stays on the bar** on a TV, since it is placed by dragging.
 
 Tested on a Philips TV with Android 12. The APK is the same as for phones; install it on the TV by sideloading.
+
+## Remote control
+
+Enable **Settings → Remote control (HTTP)** and copy the displayed bearer token.
+The API defaults to off. When enabled it listens on all interfaces on TCP port 8765
+while a FeedWatch+ activity is resumed. Use a trusted network only. HTTP carries the
+token and stream details in clear text. Turning the switch off revokes the token.
+The next time you enable it, update your clients with the new token.
+
+### Bitfocus Companion
+
+1. Use a generic HTTP connection with the phone's LAN address, for example
+   `http://192.168.1.42:8765`. Send the header `Authorization: Bearer YOUR_TOKEN`
+   on every request.
+2. Return to the source list and run the sources request below. Copy the desired
+   entry's `id`. It stays stable while the protocol and source name stay the same.
+3. Assign an HTTP POST action to a button press with path `/v1/play/ID`, replacing
+   `ID` with that value. Leave the body empty. Use separate buttons for
+   `/v1/audio/off`, `/v1/audio/on` and `/v1/stop`.
+4. For feedback, poll `GET /v1/status` about once per second. Match `source.id`
+   to show selection and check `videoReceived` for signal. A screen transition can
+   briefly disconnect the listener.
+
+### Debugging with curl
+
+For USB debugging, run `adb forward tcp:8765 tcp:8765` and use
+`http://127.0.0.1:8765/v1` below. Forwarding still leaves the LAN listener enabled.
+
+```sh
+base=http://192.168.1.42:8765/v1
+read -rs TOKEN
+auth="Authorization: Bearer $TOKEN"
+curl -sS -H "$auth" "$base/sources"
+id='REPLACE_WITH_SOURCE_ID'
+curl -sS -H "$auth" -X POST "$base/play/$id"
+curl -sS -H "$auth" "$base/status"
+curl -sS -H "$auth" -X POST "$base/zebra/on"
+curl -sS -H "$auth" -X POST "$base/stop"
+```
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/sources` | Array of NDI and OMT sources with `id`, `name`, `type` and `address`. Discovery pauses during playback. Return to the list to refresh. |
+| `GET /v1/status` | Always includes `screen`. During playback adds source, signal, dimensions, fps, format, program/preview tally, audio, tool settings and the HUD's formatted `stats` values. Available stats vary by receiver. |
+| `POST /v1/play/{id}` | Start from the source list or switch network streams. USB selection and permissions stay local. Stop USB playback first. |
+| `POST /v1/stop` | Close the player. |
+| `POST /v1/{tool}/on` or `/off` | Set `audio`, `zebra`, `focus`, `grid`, `waveform` or `vectorscope`. These settings persist like the on-screen controls. Viewer mode accepts audio only among these tools. |
+
+Commands return HTTP 202 when accepted. Check status for actual playback.
+Errors include 400 for malformed requests or nonempty bodies, 401 for a missing
+or invalid token, 404 for an unknown route or source, 409 for a command unavailable
+on the current screen and 503 when the app cannot respond in time.
 
 ## Building from source
 

@@ -31,6 +31,19 @@
                 android:paddingEnd="@dimen/fw_screen_padding"
                 android:paddingBottom="@dimen/fw_screen_padding">
 
+            <Switch
+                    android:id="@+id/control_enabled"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/control_title"/>
+
+            <TextView
+                    android:id="@+id/control_detail"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textIsSelectable="true"/>
+
             <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"

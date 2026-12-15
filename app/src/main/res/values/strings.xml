@@ -168,4 +168,9 @@
     <string name="stats_queue">Video queue</string>
     <string name="stats_keyframes">Keyframe requests</string>
     <string name="stats_reconnects">Reconnects</string>
+    <string name="control_title">Remote control (HTTP)</string>
+    <string name="control_disabled">Only enable on trusted networks. HTTP is unencrypted. Turning off resets the token.</string>
+    <string name="control_starting">Starting remote control…</string>
+    <string name="control_running">HTTP port %1$d · Foreground only\nAuthorization: Bearer %2$s</string>
+    <string name="control_failed">Cannot listen on port %1$d. Turn off and retry.</string>
 </resources>

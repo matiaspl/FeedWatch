@@ -579,6 +579,17 @@ public class MainActivity extends AppCompatActivity {
         return true;
     }
 
+    static NdiSource[] networkSources() {
+        return discoveredNdiSources.clone();
+    }
+
+    void playRemote(NdiSource source) {
+        cancelPendingAutoStart();
+        autoStartConsumed = true;
+        selectVideoSource(source);
+        beginStreaming();
+    }
+
     private void openSource(VideoSource chosen) {
         cancelPendingAutoStart();
         autoStartConsumed = true;
