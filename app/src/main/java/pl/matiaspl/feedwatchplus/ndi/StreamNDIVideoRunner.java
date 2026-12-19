@@ -4,6 +4,8 @@ package pl.matiaspl.feedwatchplus.ndi;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.net.wifi.WifiManager;
+import android.content.Context;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.View;
@@ -39,6 +41,7 @@ public final class StreamNDIVideoRunner implements StreamVideoRunner, Choreograp
     private Session routingSession;
     private String routeName;
     private boolean running, audioEnabled;
+    private boolean lowBandwidth;
     private long started, reconnects;
     private int tally = -1;
 
@@ -62,11 +65,18 @@ public final class StreamNDIVideoRunner implements StreamVideoRunner, Choreograp
 
     public void switchSource(NdiSource next) {
         source = next;
+        lowBandwidth = new SettingsStore().getNdiBandwidthMode() == SettingsStore.BANDWIDTH_LOW;
         reconnects = 0;
         started = SystemClock.elapsedRealtime();
         main.removeCallbacksAndMessages(null);
         stopRouting();
+        activity.onNdiBandwidthChanged(lowBandwidth);
         if (running) connect(source, true);
+    }
+
+    public void setBandwidthMode(int mode) {
+        new SettingsStore().setNdiBandwidthMode(mode);
+        switchSource(source);
     }
 
     private void connect(NdiSource endpoint, boolean followRouting) {
@@ -175,6 +185,8 @@ public final class StreamNDIVideoRunner implements StreamVideoRunner, Choreograp
     // One session owns all resources for one TCP connection. No packets cross reconnects.
     private final class Session {
         final NdiSource endpoint;
+        final boolean low = lowBandwidth;
+        final long opened = SystemClock.elapsedRealtime();
         final NdiReceiver rx;
         final NdiAudioPlayer player;
         final Thread video = new Thread(this::playVideo, "NDI-video");
@@ -223,24 +235,47 @@ public final class StreamNDIVideoRunner implements StreamVideoRunner, Choreograp
         }
 
         void receive() {
+            WifiManager.WifiLock wifiLock = null;
             try {
                 if (omt == null) {
                     int port = portOf(endpoint);
-                    rx.capture(endpoint.getHost(), port, false);
+                    long network = NdiLanNetwork.forHost(activity, endpoint.getHost());
+                    if (network != 0) {
+                        WifiManager wifi = (WifiManager) activity.getApplicationContext()
+                                .getSystemService(Context.WIFI_SERVICE);
+                        if (wifi != null) {
+                            try {
+                                wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "FeedWatch:NDI");
+                                wifiLock.acquire();
+                            } catch (SecurityException e) {
+                                Log.w("FeedWatch", "Wi-Fi performance lock unavailable", e);
+                            }
+                        }
+                    }
+                    rx.capture(endpoint.getHost(), port, false, low, network);
                     if (!rx.stopped && rx.retryWithSpeedHqRows) {
                         Log.i("FeedWatch", "Retrying NDI with SpeedHQ row support: " + endpoint.getSourceName());
-                        rx.capture(endpoint.getHost(), port, true);
+                        rx.capture(endpoint.getHost(), port, true, low, network);
                     }
                 } else {
                     omt.capture(endpoint.getHost(), portOf(endpoint));
                 }
             } catch (IOException | RuntimeException e) {
                 if (!rx.stopped) Log.w("FeedWatch", "Receive failed", e);
+            } finally {
+                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
             }
             if (!rx.stopped) main.post(this::onDisconnected);
         }
 
         private void onDisconnected() {
+            if (current == this && !endpoint.isOmt() && !low
+                    && new SettingsStore().getNdiBandwidthMode() == SettingsStore.BANDWIDTH_AUTO
+                    && SystemClock.elapsedRealtime() - opened < 10_000) {
+                lowBandwidth = true;
+                activity.onNdiBandwidthChanged(true);
+                Log.i("FeedWatch", "Retrying NDI with low bandwidth after early disconnect");
+            }
             if (routingSession == this) {
                 stopRouting();
             } else if (current != this) {

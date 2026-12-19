@@ -88,6 +88,8 @@ public class SettingsStore {
     private static final String TALLY_ENABLED_KEY = "pl.matiaspl.feedwatchplus.view.overlays.tally.enabled";
 
     private static final String LOW_BANDWIDTH_MODE_ENABLED_KEY = "pl.matiaspl.feedwatchplus.ndi.lowbandwidthmode.enabled";
+    private static final String NDI_BANDWIDTH_MODE_KEY = "pl.matiaspl.feedwatchplus.ndi.bandwidth.mode";
+    public static final int BANDWIDTH_AUTO = 0, BANDWIDTH_HIGH = 1, BANDWIDTH_LOW = 2;
 
     private static final String AUDIO_ENABLED_KEY = "pl.matiaspl.feedwatchplus.ndi.audio.enabled";
 
@@ -462,6 +464,16 @@ public class SettingsStore {
             return sharedPreferences.getBoolean(LOW_BANDWIDTH_MODE_ENABLED_KEY, false);
         }
         return false;
+    }
+
+    public int getNdiBandwidthMode() {
+        return sharedPreferences.getInt(NDI_BANDWIDTH_MODE_KEY,
+                isLowBandwidthModeEnabled() ? BANDWIDTH_LOW : BANDWIDTH_AUTO);
+    }
+
+    public void setNdiBandwidthMode(int mode) {
+        if (mode < BANDWIDTH_AUTO || mode > BANDWIDTH_LOW) throw new IllegalArgumentException("Invalid bandwidth mode");
+        sharedPreferences.edit().putInt(NDI_BANDWIDTH_MODE_KEY, mode).apply();
     }
 
     public void setLowBandwidthModeEnabled(boolean enabled) {

@@ -2,6 +2,7 @@
 package pl.matiaspl.feedwatchplus;
 
 import android.app.PictureInPictureParams;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.content.pm.ActivityInfo;
@@ -1285,7 +1286,7 @@ public class StreamVideoActivity extends AppCompatActivity {
 
         // tally only exists for NDI sources
         viewBinding.tallyChip.setVisibility(isUvc ? View.GONE : View.VISIBLE);
-        viewBinding.lowBandwidthChip.setVisibility(View.GONE);
+        updateNdiBandwidthChip();
 
         if (isUvc) {
             viewBinding.resolutionChip.setOnClickListener(view -> {
@@ -1293,6 +1294,37 @@ public class StreamVideoActivity extends AppCompatActivity {
                 showResolutionPicker();
             });
         }
+    }
+
+    private void updateNdiBandwidthChip() {
+        boolean available = videoSource instanceof NdiSource && !((NdiSource) videoSource).isOmt();
+        viewBinding.lowBandwidthChip.setVisibility(available ? View.VISIBLE : View.GONE);
+        if (!available) {
+            viewBinding.lowBandwidthChip.setOnClickListener(null);
+            return;
+        }
+        onNdiBandwidthChanged(new SettingsStore().getNdiBandwidthMode() == SettingsStore.BANDWIDTH_LOW);
+        viewBinding.lowBandwidthChip.setContentDescription(getString(R.string.ndi_bandwidth_picker));
+        viewBinding.lowBandwidthChip.setOnClickListener(v -> {
+            extendMenuTimeout();
+            if (!(runner instanceof StreamNDIVideoRunner)) return;
+            String[] options = {getString(R.string.ndi_bandwidth_auto), getString(R.string.ndi_bandwidth_high),
+                    getString(R.string.ndi_bandwidth_low)};
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.ndi_bandwidth_picker)
+                    .setSingleChoiceItems(options, new SettingsStore().getNdiBandwidthMode(), (dialog, which) -> {
+                        dialog.dismiss();
+                        if (runner instanceof StreamNDIVideoRunner)
+                            ((StreamNDIVideoRunner) runner).setBandwidthMode(which);
+                    })
+                    .setPositiveButton(android.R.string.cancel, null)
+                    .setOnDismissListener(dialog -> extendMenuTimeout())
+                    .show();
+        });
+    }
+
+    public void onNdiBandwidthChanged(boolean low) {
+        viewBinding.lowBandwidthChip.setText(low ? R.string.hud_low_bandwidth : R.string.hud_high_bandwidth);
     }
 
     /**
@@ -1840,6 +1872,7 @@ public class StreamVideoActivity extends AppCompatActivity {
     private void switchNdiSource(NdiSource source) {
         String sourceName = source.getSourceName();
         videoSource = source;
+        updateNdiBandwidthChip();
         // a new runner, e.g. after the screen was off, connects to it as well
         MainActivity.selectVideoSource(source);
         viewBinding.sourceTypeBadge.setText(source.isOmt() ? R.string.badge_omt : R.string.badge_ndi);

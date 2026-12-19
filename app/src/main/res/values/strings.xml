@@ -61,6 +61,11 @@
     <!-- Stream HUD -->
     <string name="hud_close">Close stream</string>
     <string name="hud_low_bandwidth">LOW BW</string>
+    <string name="hud_high_bandwidth">HIGH BW</string>
+    <string name="ndi_bandwidth_picker">NDI bandwidth</string>
+    <string name="ndi_bandwidth_auto">Auto</string>
+    <string name="ndi_bandwidth_high">High (full quality)</string>
+    <string name="ndi_bandwidth_low">Low (proxy)</string>
     <string name="hud_tally_program">PGM</string>
     <string name="hud_tally_preview">PVW</string>
     <string name="hud_tally_idle">TALLY</string>

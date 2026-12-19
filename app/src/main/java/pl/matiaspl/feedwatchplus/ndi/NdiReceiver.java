@@ -107,7 +107,7 @@ final class NdiReceiver {
         this.onRoute = onRoute;
     }
 
-    native void capture(String host, int port, boolean speedHqRows);
+    native void capture(String host, int port, boolean speedHqRows, boolean lowBandwidth, long networkHandle);
 
     private int control() {
         if (stopped) return -1;

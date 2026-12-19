@@ -1,6 +1,6 @@
 --- recv-android.c
 +++ recv-android.c
-@@ -369,4 +369,10 @@
+@@ -369,4 +369,16 @@
  
      return ictx;
 +}
@@ -9,6 +9,12 @@
 +    internal_recv_ctx_t *ictx = ctx;
 +    const char *streams = "<ndi_enabled_streams video=\"true\" audio=\"true\" text=\"true\" shq_skip_block=\"true\" shq_short_dc=\"false\"/>";
 +    return meta_set(&ictx->meta[3], streams, strlen(streams));
++}
++
++int noidea_android_low_bandwidth(noidea_recv_ctx_t ctx) {
++    internal_recv_ctx_t *ictx = ctx;
++    const char *video = "<ndi_video quality=\"low\" quality_timestamp=\"0\"/>";
++    return meta_set(&ictx->meta[2], video, strlen(video));
  }
  
 @@ -784,4 +784,17 @@

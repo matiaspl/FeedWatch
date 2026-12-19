@@ -27,6 +27,7 @@ foreach(patch_file libnoidea-pcm.patch libnoidea-video.patch)
         COMMAND_ERROR_IS_FATAL ANY)
 endforeach()
 add_library(noidea SHARED "${android_receiver}" "${LIBNOIDEA_DIR}/src/scramble.c")
+target_link_libraries(noidea log android)
 set_source_files_properties("${android_receiver}" PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/socket-compat.h")
 target_include_directories(noidea PUBLIC "${LIBNOIDEA_DIR}/include" PRIVATE "${LIBNOIDEA_DIR}/src")

@@ -10,7 +10,9 @@
 #include "speedhq-rows.h"
 extern "C" {
 #include <noidea/recv.h>
+void feedwatch_set_network(uint64_t handle);
 int noidea_android_enable_speedhq_rows(noidea_recv_ctx_t ctx);
+int noidea_android_low_bandwidth(noidea_recv_ctx_t ctx);
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 }
@@ -79,7 +81,7 @@ struct SpeedHQ {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_pl_matiaspl_feedwatchplus_ndi_NdiReceiver_capture(JNIEnv *env, jobject self, jstring address, jint port, jboolean speedHqRows) {
+Java_pl_matiaspl_feedwatchplus_ndi_NdiReceiver_capture(JNIEnv *env, jobject self, jstring address, jint port, jboolean speedHqRows, jboolean lowBandwidth, jlong networkHandle) {
     jclass cls = env->GetObjectClass(self);
     Capture c{env, self,
         env->GetMethodID(cls,"video","(IIIIIIJJJLjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V"),
@@ -93,8 +95,12 @@ Java_pl_matiaspl_feedwatchplus_ndi_NdiReceiver_capture(JNIEnv *env, jobject self
     noidea_opts opts{host, (uint16_t)port, NDI_TALLY_NONE};
     auto ctx = noidea_recv_create(&opts, deliver, &c, 0);
     const char *stage = "connect";
-    if (ctx && (!speedHqRows || noidea_android_enable_speedhq_rows(ctx) == 0)
-            && noidea_recv_connect(ctx) == 0) {
+    feedwatch_set_network((uint64_t)networkHandle);
+    int connected = ctx && (!speedHqRows || noidea_android_enable_speedhq_rows(ctx) == 0)
+            && (!lowBandwidth || noidea_android_low_bandwidth(ctx) == 0)
+            ? noidea_recv_connect(ctx) : -1;
+    feedwatch_set_network(0);
+    if (connected == 0) {
         stage = "handshake";
         pollfd fd{noidea_recv_get_socket_fd(ctx), POLLIN, 0};
         timeval timeout{2, 0};
@@ -140,7 +146,14 @@ Java_pl_matiaspl_feedwatchplus_ndi_NdiReceiver_capture(JNIEnv *env, jobject self
                 if (type > 2 || sub > 65536 || body > 32 * 1024 * 1024 ||
                     sub < (type == 0 ? 56u : type == 1 ? 24u : 8u)) break;
                 stage = "packet payload";
-                if (noidea_recv_capture(ctx) < 0) break;
+                errno = 0;
+                int captured = noidea_recv_capture(ctx);
+                if (captured < 0) {
+                    __android_log_print(ANDROID_LOG_WARN, "FeedWatch",
+                        "Packet failed: type=%u header=%u body=%u result=%d errno=%d",
+                        type, sub, body, captured, errno);
+                    break;
+                }
             }
         }
     }
