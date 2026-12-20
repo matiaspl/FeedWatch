@@ -1,0 +1,23 @@
+--- a/src/recv.c
++++ b/src/recv.c
+@@ -558,6 +558,8 @@
+     video->fps_num = GetDWLE(header, 12);
+     video->fps_den = GetDWLE(header, 16);
+     video->timecode = GetQWLE(header, 48);
++    uint32_t field = GetDWLE(header, 24);
++    video->field = field == 1 || field == 2 ? field : 0;
+     video->size = data_len;
+     video->data = malloc(data_len);
+     if (!video->data) {
+--- a/include/noidea/packet.h
++++ b/include/noidea/packet.h
+@@ -76,6 +76,9 @@
+ 
+     uint8_t *data;
+     size_t size;
++
++    /* 0 is a full frame, 1 and 2 are the first and second fields. */
++    uint32_t field;
+ } noidea_packet_video_t;
+ 
+ typedef struct {

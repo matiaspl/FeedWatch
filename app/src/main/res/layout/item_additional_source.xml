@@ -13,6 +13,7 @@
               android:paddingEnd="4dp">
 
     <TextView
+            android:id="@+id/additionalSourceBadge"
             android:layout_width="44dp"
             android:layout_height="22dp"
             android:background="@drawable/bg_badge_ndi"

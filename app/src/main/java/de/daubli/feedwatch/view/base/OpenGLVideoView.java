@@ -1,3 +1,4 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.view.base;
 
 import java.nio.ByteBuffer;
@@ -96,6 +97,11 @@ public class OpenGLVideoView extends GLSurfaceView {
             discarded.countDown();
         });
         return discarded.await(timeoutMillis, TimeUnit.MILLISECONDS);
+    }
+
+    public void setDecoderSurface(@Nullable DecoderSurface target) {
+        queueEvent(() -> videoRenderer.setDecoderSurface(target));
+        requestRender();
     }
 
     public Rect getVideoRect() {

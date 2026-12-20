@@ -1,3 +1,4 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 plugins {
     id 'com.android.application'
 }
@@ -25,15 +26,6 @@ android {
         buildConfig true
     }
 
-    sourceSets {
-        main {
-            // The libs directory contains prebuilt libraries that are used by the
-            // app's library defined in CMakeLists.txt via an IMPORTED target.
-            // ffmpeg-libs holds the FFmpeg build for NDI HX (ffmpeg/build-android.sh), when it was built
-            jniLibs.srcDirs = ['libs', 'ffmpeg-libs']
-        }
-    }
-
     defaultConfig {
         applicationId "de.daubli.feedwatch"
         minSdk 25
@@ -43,11 +35,26 @@ android {
         buildConfigField "String", "GIT_COMMIT", "\"${gitCommit()}\""
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        if (project.hasProperty("ndiSdkDir")) {
+            def sdkLib = new File(rootProject.file(project.property("ndiSdkDir")), "lib")
+            def abis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"].findAll {
+                new File(sdkLib, it + "/libndi.so").isFile()
+            }
+            if (abis.isEmpty()) throw new GradleException("No Android libndi.so found in ndiSdkDir/lib")
+            if (project.hasProperty("targetAbi")) {
+                def requested = project.property("targetAbi").toString()
+                if (!abis.contains(requested)) throw new GradleException("SDK does not contain " + requested)
+                abis = [requested]
+            }
+            ndk { abiFilters.addAll(abis) }
+        }
 
         externalNativeBuild {
             cmake {
+                if (project.hasProperty("ndiSdkDir")) arguments "-DNDI_SDK_DIR=" + rootProject.file(project.property("ndiSdkDir"))
+                if (project.hasProperty("libvmxDir")) arguments "-DLIBVMX_DIR=" + rootProject.file(project.property("libvmxDir"))
                 cppFlags "-std=c++17"
-                // required by the Oboe prefab package; libndi links its own C++ runtime statically
+                // required by the Oboe prefab package
                 // flexible page sizes align libndi-wrapper.so to 16 KB for devices with 16 KB pages (Android 17)
                 arguments "-DANDROID_STL=c++_shared", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
             }
@@ -63,8 +70,20 @@ android {
 
     ndkVersion "27.3.13750724"
 
+    sourceSets {
+        main {
+            if (project.hasProperty("ndiSdkDir")) {
+                jniLibs.srcDir(new File(rootProject.file(project.property("ndiSdkDir")), "lib"))
+            }
+            jniLibs.srcDir(project.hasProperty("hxDecoderDir") ? rootProject.file(project.property("hxDecoderDir")) : file("ffmpeg-libs"))
+        }
+    }
+
     packaging {
         jniLibs {
+            excludes += ["**/libndifile.so"]
+            // Old checkouts can still contain ignored SDK binaries.
+
             // Compressed libraries are extracted on install, so only their LOAD segments need 16 KB alignment,
             // and the APK stays a third of the size
             useLegacyPackaging = true
@@ -72,6 +91,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix ".restored"
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

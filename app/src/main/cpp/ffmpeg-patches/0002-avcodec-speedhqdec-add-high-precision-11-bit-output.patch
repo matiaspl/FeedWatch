@@ -1,0 +1,524 @@
+From 8ef7a6888f7f26d3fee96a119f0fd480ccfa9985 Mon Sep 17 00:00:00 2001
+From: Mateusz Starzak <mstarzak@gmail.com>
+Date: Thu, 17 Dec 2026 12:46:15 +0100
+Subject: [PATCH 2/2] avcodec/speedhqdec: add high precision 11-bit output
+
+The IDCT inside the SpeedHQ SDK produces 11-bit samples, which the 8-bit
+output formats throw away. Add a high_precision option that keeps them, for
+the three variants NDI actually sends: SHQ0, SHQ2 and SHQ7.
+
+Matching the SDK bit for bit needs its own transform: an AAN-prescaled matrix
+multiply over the rows followed by the AP-922 butterfly over the columns, with
+measured rounding offsets per row. The row basis turns out to be nothing but
+ff_aanscales[] read with (2 * col + 1) * k folded into the first quadrant, so
+it is built at init instead of carried as a table.
+
+The row pass is a full 8-point matrix multiply where the column pass is a
+butterfly. A butterfly on the rows would be about four times faster and would
+not be bit exact, which is the whole point, so it stays as it is.
+
+The two shortcuts for a flat block are deliberately not the same. A row with
+no AC coefficients wraps around 16 bits, like the rest of the pipeline; a
+block with no AC coefficients anywhere never reaches the transform at all and
+saturates instead. Both were measured against the SDK with crafted streams
+sweeping the running DC past the point where the two part company.
+
+Samples are left aligned in the 16-bit words, which is how the SDK hands them
+out too.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ configure               |   2 +-
+ doc/decoders.texi       |  17 +++
+ libavcodec/speedhqdec.c | 277 +++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 266 insertions(+), 30 deletions(-)
+
+diff --git a/configure b/configure
+index 37eaf8d..60e9633 100755
+--- a/configure
++++ b/configure
+@@ -3298,7 +3298,7 @@ smvjpeg_decoder_select="mjpeg_decoder"
+ snow_decoder_select="dwt h264qpel rangecoder videodsp"
+ snow_encoder_select="dwt h264qpel hpeldsp me_cmp mpegvideoencdsp rangecoder videodsp"
+ sp5x_decoder_select="mjpeg_decoder"
+-speedhq_decoder_select="blockdsp idctdsp"
++speedhq_decoder_select="aandcttables blockdsp idctdsp"
+ speedhq_encoder_select="mpegvideoenc"
+ srgc_decoder_select="inflate_wrapper"
+ svq1_decoder_select="hpeldsp"
+diff --git a/doc/decoders.texi b/doc/decoders.texi
+index 16890d6..f92bff4 100644
+--- a/doc/decoders.texi
++++ b/doc/decoders.texi
+@@ -281,6 +281,23 @@ A :-separate list of hexadecimal plugin UIDs to load in an internal session
+ 
+ @end table
+ 
++@section speedhq
++
++NewTek SpeedHQ decoder.
++
++@subsection Options
++
++@table @option
++
++@item high_precision
++Keep the full 11-bit precision of the IDCT output instead of rounding it down to
++8 bits. Each sample is stored left aligned in a native-endian 16-bit word, so
++SHQ0 decodes to @code{yuv420p16}, SHQ2 to @code{yuv422p16} and SHQ7 to
++@code{yuva422p16}. Decoding any other variant fails while this is enabled. The
++default is disabled.
++
++@end table
++
+ @section v210
+ 
+ Uncompressed 4:2:2 10-bit decoder.
+diff --git a/libavcodec/speedhqdec.c b/libavcodec/speedhqdec.c
+index 4010cfb..a8ce0f9 100644
+--- a/libavcodec/speedhqdec.c
++++ b/libavcodec/speedhqdec.c
+@@ -27,8 +27,11 @@
+ #define BITSTREAM_READER_LE
+ 
+ #include "libavutil/attributes.h"
++#include "libavutil/intreadwrite.h"
+ #include "libavutil/mem_internal.h"
++#include "libavutil/opt.h"
+ 
++#include "aandcttab.h"
+ #include "avcodec.h"
+ #include "blockdsp.h"
+ #include "codec_internal.h"
+@@ -53,11 +56,30 @@
+ /* Quality byte, 16-bit width and height, and three bytes of subsampling flags. */
+ #define SHQ_ROW_HEADER_SIZE 8
+ 
++/*
++ * The IDCT the SDK uses internally produces 11-bit samples. They are left
++ * aligned in the 16-bit output words, which is how the SDK hands them out as
++ * well, so the range is 0..65504 rather than 0..65535.
++ */
++#define SHQ_11BIT_SHIFT 5
++
++/*
++ * The column pass is the AP-922 butterfly, with the same constants as
++ * ff_xvid_idct() uses at twice the scale.
++ */
++#define SHQ_TAN1  0x1976   /* tan(    pi / 16)     in Q15 */
++#define SHQ_TAN2  0x3505   /* tan(2 * pi / 16)     in Q15 */
++#define SHQ_TAN3 -10873    /* tan(3 * pi / 16) - 1 in Q15 */
++#define SHQ_COS4  0x2d41   /* cos(4 * pi / 16) / 2 in Q15 */
++
+ typedef struct SHQContext {
++    const AVClass *class;
++    int high_precision;
+     BlockDSPContext bdsp;
+     IDCTDSPContext idsp;
+     uint8_t permutated_intra_scantable[64];
+     int quant_matrix[64];
++    int16_t quant_matrix_natural[64];  /* quant_matrix[], but not zigzagged */
+     enum { SHQ_SUBSAMPLING_420, SHQ_SUBSAMPLING_422, SHQ_SUBSAMPLING_444 }
+         subsampling;
+     enum { SHQ_NO_ALPHA, SHQ_RLE_ALPHA, SHQ_DCT_ALPHA } alpha_type;
+@@ -152,15 +174,165 @@ static inline int decode_alpha_block(const SHQContext *s, GetBitContext *gb, uin
+     return 0;
+ }
+ 
++/*
++ * Basis of the row pass: the AAN-prescaled DCT matrix. Entry [scale][col][k] is
++ * 16384 * sqrt(2) * cos((2 * col + 1) * k * pi / 16), prescaled by
++ * ff_aanscales[scale * 8] / 16384 and with k == 0 taken unscaled. Folding
++ * (2 * col + 1) * k into the first quadrant lands on an ff_aanscales[] entry
++ * every time, so there is nothing to round and no table to carry around.
++ */
++static int16_t speedhq_basis[4][4][8];
++
++static av_cold void compute_speedhq_basis(void)
++{
++    for (int scale = 0; scale < 4; scale++)
++        for (int col = 0; col < 4; col++)
++            for (int k = 0; k < 8; k++) {
++                int j = (2 * col + 1) * k % 32, sign = 1;
++
++                if (j > 16)        /* cos(2 * pi - x) =  cos(x) */
++                    j = 32 - j;
++                if (j > 8) {       /* cos(    pi - x) = -cos(x) */
++                    j = 16 - j;
++                    sign = -1;
++                }
++                speedhq_basis[scale][col][k] =
++                    j == 8 ? 0 : sign * ff_aanscales[scale * 8 + j];
++            }
++}
++
++/* The SDK's fixed point pipeline wraps around 16 bits where it does not clip. */
++static inline int wrap16(int x)
++{
++    unsigned v = (unsigned)x & 0xFFFF;
++
++    return v >= 0x8000 ? (int)v - 0x10000 : (int)v;
++}
++
++static inline int mul_q15(int x, int k)
++{
++    return av_clip_int16((x * k) >> 15);
++}
++
++/*
++ * What a row with no AC coefficients collapses to. This one wraps: a block
++ * whose first row is flat but whose later rows are not follows the wrap
++ * exactly, checked against the SDK with a crafted DC sweep.
++ */
++static inline int speedhq_dc_row_11bit(int dc)
++{
++    return wrap16(dc * 8 + 4);
++}
++
++/*
++ * A block with no AC coefficients anywhere never reaches the transform in the
++ * SDK, and that path saturates instead of wrapping. The same DC sweep shows
++ * the two part company from a DC of 4096 up, where wrapping would turn a
++ * saturated block black.
++ */
++static void speedhq_idct_dc_put_11bit(uint8_t *dest, int linesize, int dc)
++{
++    uint16_t sample = av_clip_uintp2(av_clip_int16(dc * 8 + 4) >> 3, 11) << SHQ_11BIT_SHIFT;
++
++    for (int y = 0; y < 8; y++)
++        for (int x = 0; x < 8; x++)
++            AV_WN16A(dest + y * linesize + 2 * x, sample);
++}
++
++/*
++ * Reproduces the SDK's 11-bit IDCT bit for bit: an AAN-prescaled matrix
++ * multiply over the rows, then the AP-922 butterfly over the columns. The
++ * per-row rounding offsets were measured against the SDK; unlike the basis
++ * they do not follow from the transform.
++ *
++ * block[] is in natural order and still quantized; quant[] matches it and must
++ * hold the unscaled 16 that the DC coefficient was coded against.
++ */
++static void speedhq_idct_put_11bit(uint8_t *dest, int linesize,
++                                   const int16_t *block, const int16_t *quant)
++{
++    static const uint8_t row_scale[8] = { 0, 1, 2, 3, 0, 3, 2, 1 };
++    static const uint16_t row_bias[8] = { 8192, 449, 282, 150, 0, 15, 64, 64 };
++    int16_t pixels[64];
++    int tmp[8][8];
++
++    for (int row = 0; row < 8; row++) {
++        const int16_t (*basis)[8] = speedhq_basis[row_scale[row]];
++        int input[8];
++
++        if (row == 0) {
++            int ac = 0;
++
++            for (int k = 1; k < 8; k++)
++                ac |= block[k];
++            if (!ac) {
++                for (int col = 0; col < 8; col++)
++                    tmp[0][col] = speedhq_dc_row_11bit(block[0]);
++                continue;
++            }
++        }
++
++        for (int k = 0; k < 8; k++)
++            input[k] = wrap16(block[row * 8 + k] * quant[row * 8 + k]) >> 4;
++
++        for (int col = 0; col < 4; col++) {
++            int even = row_bias[row], odd = 0;
++
++            for (int k = 0; k < 8; k += 2) {
++                even += input[k]     * basis[col][k];
++                odd  += input[k + 1] * basis[col][k + 1];
++            }
++            tmp[row][col]     = av_clip_int16((even + odd) >> 11);
++            tmp[row][7 - col] = av_clip_int16((even - odd) >> 11);
++        }
++    }
++
++    for (int col = 0; col < 8; col++) {
++        int a0 = tmp[0][col], a1 = tmp[1][col], a2 = tmp[2][col], a3 = tmp[3][col];
++        int a4 = tmp[4][col], a5 = tmp[5][col], a6 = tmp[6][col], a7 = tmp[7][col];
++        /* Even part. */
++        int t0 = wrap16(a0 + a4);
++        int t1 = wrap16(a0 - a4);
++        int t2 = wrap16(mul_q15(a2, SHQ_TAN2) - a6);
++        int t3 = wrap16(mul_q15(a6, SHQ_TAN2) + a2);
++        int e0 = wrap16(t3 + t0), e1 = wrap16(t2 + t1);
++        int e2 = wrap16(t1 - t2), e3 = wrap16(t0 - t3);
++        /* Odd part. */
++        int t4 = wrap16(mul_q15(a1, SHQ_TAN1) - a7);
++        int t5 = wrap16(mul_q15(a7, SHQ_TAN1) + a1);
++        int t6 = wrap16(wrap16(a3 - a5) + mul_q15(a3, SHQ_TAN3));
++        int t7 = wrap16(wrap16(a5 + a3) + mul_q15(a5, SHQ_TAN3));
++        int t8 = wrap16(t5 - t7), t9 = wrap16(t6 + t4);
++        int o0 = wrap16(t5 + t7), o3 = wrap16(t4 - t6);
++        int o1 = wrap16(2 * mul_q15(wrap16(t8 + t9), SHQ_COS4));
++        int o2 = wrap16(2 * mul_q15(wrap16(t8 - t9), SHQ_COS4));
++        int out[8] = {
++            wrap16(o0 + e0), wrap16(o1 + e1), wrap16(o2 + e2), wrap16(o3 + e3),
++            wrap16(e3 - o3), wrap16(e2 - o2), wrap16(e1 - o1), wrap16(e0 - o0),
++        };
++
++        for (int row = 0; row < 8; row++)
++            pixels[row * 8 + col] = av_clip_uintp2(out[row] >> 3, 11);
++    }
++
++    for (int y = 0; y < 8; y++)
++        for (int x = 0; x < 8; x++)
++            AV_WN16A(dest + y * linesize + 2 * x,
++                     pixels[y * 8 + x] << SHQ_11BIT_SHIFT);
++}
++
+ static inline int decode_dct_block_mode(const SHQContext *s, GetBitContext *gb,
+                                         int last_dc[4], int component,
+                                         uint8_t *dest, int linesize,
+                                         enum SHQBlockMode mode)
+ {
++    const int high_precision = s->high_precision;
+     const int *quant_matrix = s->quant_matrix;
+-    const uint8_t *scantable = s->permutated_intra_scantable;
++    /* The 11-bit IDCT dequantizes itself, so it wants natural order. */
++    const uint8_t *scantable = high_precision ? ff_zigzag_direct
++                                              : s->permutated_intra_scantable;
+     LOCAL_ALIGNED_32(int16_t, block, [64]);
+-    int dc_offset = 0;
++    int has_ac = 0, dc_offset = 0;
+ 
+     s->bdsp.clear_block(block);
+ 
+@@ -204,12 +376,19 @@ static inline int decode_dct_block_mode(const SHQContext *s, GetBitContext *gb,
+                     return AVERROR_INVALIDDATA;
+             }
+ 
+-            block[scantable[i]] = (level * quant_matrix[i]) >> 4;
++            block[scantable[i]] = high_precision ? level
++                                                  : (level * quant_matrix[i]) >> 4;
++            has_ac |= level;
+         }
+         CLOSE_READER(re, gb);
+     }
+ 
+-    s->idsp.idct_put(dest, linesize, block);
++    if (!high_precision)
++        s->idsp.idct_put(dest, linesize, block);
++    else if (has_ac)
++        speedhq_idct_put_11bit(dest, linesize, block, s->quant_matrix_natural);
++    else
++        speedhq_idct_dc_put_11bit(dest, linesize, block[0]);
+ 
+     return 0;
+ }
+@@ -224,6 +403,7 @@ static inline int decode_dct_block(const SHQContext *s, GetBitContext *gb,
+ 
+ static int decode_speedhq_border(const SHQContext *s, GetBitContext *gb, AVFrame *frame, int field_number, int line_stride)
+ {
++    int pixel_size  = 1 << s->high_precision;
+     int linesize_y  = frame->linesize[0] * line_stride;
+     int linesize_cb = frame->linesize[1] * line_stride;
+     int linesize_cr = frame->linesize[2] * line_stride;
+@@ -239,27 +419,27 @@ static int decode_speedhq_border(const SHQContext *s, GetBitContext *gb, AVFrame
+         uint8_t last_alpha[16];
+         int x = frame->width - 8;
+ 
+-        dest_y = frame->data[0] + frame->linesize[0] * (y + field_number) + x;
++        dest_y = frame->data[0] + frame->linesize[0] * (y + field_number) + x * pixel_size;
+         if (s->subsampling == SHQ_SUBSAMPLING_420) {
+-            dest_cb = frame->data[1] + frame->linesize[1] * (y/2 + field_number) + x / 2;
+-            dest_cr = frame->data[2] + frame->linesize[2] * (y/2 + field_number) + x / 2;
++            dest_cb = frame->data[1] + frame->linesize[1] * (y/2 + field_number) + x / 2 * pixel_size;
++            dest_cr = frame->data[2] + frame->linesize[2] * (y/2 + field_number) + x / 2 * pixel_size;
+         } else {
+             av_assert2(s->subsampling == SHQ_SUBSAMPLING_422);
+-            dest_cb = frame->data[1] + frame->linesize[1] * (y + field_number) + x / 2;
+-            dest_cr = frame->data[2] + frame->linesize[2] * (y + field_number) + x / 2;
++            dest_cb = frame->data[1] + frame->linesize[1] * (y + field_number) + x / 2 * pixel_size;
++            dest_cr = frame->data[2] + frame->linesize[2] * (y + field_number) + x / 2 * pixel_size;
+         }
+         if (s->alpha_type != SHQ_NO_ALPHA) {
+             memset(last_alpha, 255, sizeof(last_alpha));
+-            dest_a = frame->data[3] + frame->linesize[3] * (y + field_number) + x;
++            dest_a = frame->data[3] + frame->linesize[3] * (y + field_number) + x * pixel_size;
+         }
+ 
+         if ((ret = decode_dct_block(s, gb, last_dc, 0, dest_y, linesize_y)) < 0)
+             return ret;
+-        if ((ret = decode_dct_block(s, gb, last_dc, 0, dest_y + 8, linesize_y)) < 0)
++        if ((ret = decode_dct_block(s, gb, last_dc, 0, dest_y + 8 * pixel_size, linesize_y)) < 0)
+             return ret;
+         if ((ret = decode_dct_block(s, gb, last_dc, 0, dest_y + 8 * linesize_y, linesize_y)) < 0)
+             return ret;
+-        if ((ret = decode_dct_block(s, gb, last_dc, 0, dest_y + 8 * linesize_y + 8, linesize_y)) < 0)
++        if ((ret = decode_dct_block(s, gb, last_dc, 0, dest_y + 8 * linesize_y + 8 * pixel_size, linesize_y)) < 0)
+             return ret;
+         if ((ret = decode_dct_block(s, gb, last_dc, 1, dest_cb, linesize_cb)) < 0)
+             return ret;
+@@ -283,11 +463,11 @@ static int decode_speedhq_border(const SHQContext *s, GetBitContext *gb, AVFrame
+             /* Alpha encoded exactly like luma. */
+             if ((ret = decode_dct_block(s, gb, last_dc, 3, dest_a, linesize_a)) < 0)
+                 return ret;
+-            if ((ret = decode_dct_block(s, gb, last_dc, 3, dest_a + 8, linesize_a)) < 0)
++            if ((ret = decode_dct_block(s, gb, last_dc, 3, dest_a + 8 * pixel_size, linesize_a)) < 0)
+                 return ret;
+             if ((ret = decode_dct_block(s, gb, last_dc, 3, dest_a + 8 * linesize_a, linesize_a)) < 0)
+                 return ret;
+-            if ((ret = decode_dct_block(s, gb, last_dc, 3, dest_a + 8 * linesize_a + 8, linesize_a)) < 0)
++            if ((ret = decode_dct_block(s, gb, last_dc, 3, dest_a + 8 * linesize_a + 8 * pixel_size, linesize_a)) < 0)
+                 return ret;
+         }
+     }
+@@ -299,6 +479,7 @@ static int decode_speedhq_field(const SHQContext *s, const uint8_t *buf, int buf
+ {
+     int ret, x, y, slice_offsets[5];
+     uint32_t slice_begin, slice_end;
++    int pixel_size  = 1 << s->high_precision;
+     int linesize_y  = frame->linesize[0] * line_stride;
+     int linesize_cb = frame->linesize[1] * line_stride;
+     int linesize_cr = frame->linesize[2] * line_stride;
+@@ -353,11 +534,11 @@ static int decode_speedhq_field(const SHQContext *s, const uint8_t *buf, int buf
+             /* Decode the four luma blocks. */
+             if ((ret = decode_dct_block(s, &gb, last_dc, 0, dest_y, linesize_y)) < 0)
+                 return ret;
+-            if ((ret = decode_dct_block(s, &gb, last_dc, 0, dest_y + 8, linesize_y)) < 0)
++            if ((ret = decode_dct_block(s, &gb, last_dc, 0, dest_y + 8 * pixel_size, linesize_y)) < 0)
+                 return ret;
+             if ((ret = decode_dct_block(s, &gb, last_dc, 0, dest_y + 8 * linesize_y, linesize_y)) < 0)
+                 return ret;
+-            if ((ret = decode_dct_block(s, &gb, last_dc, 0, dest_y + 8 * linesize_y + 8, linesize_y)) < 0)
++            if ((ret = decode_dct_block(s, &gb, last_dc, 0, dest_y + 8 * linesize_y + 8 * pixel_size, linesize_y)) < 0)
+                 return ret;
+ 
+             /*
+@@ -378,22 +559,22 @@ static int decode_speedhq_field(const SHQContext *s, const uint8_t *buf, int buf
+ 
+                 if (s->subsampling == SHQ_SUBSAMPLING_444) {
+                     /* Top-right and bottom-right blocks. */
+-                    if ((ret = decode_dct_block(s, &gb, last_dc, 1, dest_cb + 8, linesize_cb)) < 0)
++                    if ((ret = decode_dct_block(s, &gb, last_dc, 1, dest_cb + 8 * pixel_size, linesize_cb)) < 0)
+                         return ret;
+-                    if ((ret = decode_dct_block(s, &gb, last_dc, 2, dest_cr + 8, linesize_cr)) < 0)
++                    if ((ret = decode_dct_block(s, &gb, last_dc, 2, dest_cr + 8 * pixel_size, linesize_cr)) < 0)
+                         return ret;
+-                    if ((ret = decode_dct_block(s, &gb, last_dc, 1, dest_cb + 8 * linesize_cb + 8, linesize_cb)) < 0)
++                    if ((ret = decode_dct_block(s, &gb, last_dc, 1, dest_cb + 8 * linesize_cb + 8 * pixel_size, linesize_cb)) < 0)
+                         return ret;
+-                    if ((ret = decode_dct_block(s, &gb, last_dc, 2, dest_cr + 8 * linesize_cr + 8, linesize_cr)) < 0)
++                    if ((ret = decode_dct_block(s, &gb, last_dc, 2, dest_cr + 8 * linesize_cr + 8 * pixel_size, linesize_cr)) < 0)
+                         return ret;
+ 
+-                    dest_cb += 8;
+-                    dest_cr += 8;
++                    dest_cb += 8 * pixel_size;
++                    dest_cr += 8 * pixel_size;
+                 }
+             }
+-            dest_y += 16;
+-            dest_cb += 8;
+-            dest_cr += 8;
++            dest_y += 16 * pixel_size;
++            dest_cb += 8 * pixel_size;
++            dest_cr += 8 * pixel_size;
+ 
+             if (s->alpha_type == SHQ_RLE_ALPHA) {
+                 /* Alpha coded using 16x8 RLE blocks. */
+@@ -406,13 +587,13 @@ static int decode_speedhq_field(const SHQContext *s, const uint8_t *buf, int buf
+                 /* Alpha encoded exactly like luma. */
+                 if ((ret = decode_dct_block(s, &gb, last_dc, 3, dest_a, linesize_a)) < 0)
+                     return ret;
+-                if ((ret = decode_dct_block(s, &gb, last_dc, 3, dest_a + 8, linesize_a)) < 0)
++                if ((ret = decode_dct_block(s, &gb, last_dc, 3, dest_a + 8 * pixel_size, linesize_a)) < 0)
+                     return ret;
+                 if ((ret = decode_dct_block(s, &gb, last_dc, 3, dest_a + 8 * linesize_a, linesize_a)) < 0)
+                     return ret;
+-                if ((ret = decode_dct_block(s, &gb, last_dc, 3, dest_a + 8 * linesize_a + 8, linesize_a)) < 0)
++                if ((ret = decode_dct_block(s, &gb, last_dc, 3, dest_a + 8 * linesize_a + 8 * pixel_size, linesize_a)) < 0)
+                     return ret;
+-                dest_a += 16;
++                dest_a += 16 * pixel_size;
+             }
+         }
+     }
+@@ -521,7 +702,8 @@ static int decode_speedhq_macroblock(const SHQContext *s, GetBitContext *gb,
+                 mode = SHQ_BLOCK_DC_ONLY;
+         }
+ 
+-        dest = frame->data[plane] + block_y * linesize + block_x;
++        dest = frame->data[plane] + block_y * linesize +
++               block_x * (1 << s->high_precision);
+         ret = decode_dct_block_mode(s, gb, last_dc, plane, dest, linesize, mode);
+         if (ret < 0)
+             return ret;
+@@ -664,6 +846,11 @@ static int speedhq_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+         return avpkt->size;
+ 
+     compute_quant_matrix(s->quant_matrix, 100 - quality);
++    if (s->high_precision) {
++        for (int i = 0; i < 64; i++)
++            s->quant_matrix_natural[ff_zigzag_direct[i]] = s->quant_matrix[i];
++        s->quant_matrix_natural[0] = 16;
++    }
+ 
+     avctx->coded_width = FFALIGN(avctx->width, 16);
+     avctx->coded_height = FFALIGN(avctx->height, 16);
+@@ -812,6 +999,7 @@ static av_cold void speedhq_static_init(void)
+                       FF_ARRAY_ELEMS(speedhq_rl_vlc), VLC_INIT_LE);
+ 
+     compute_alpha_vlcs();
++    compute_speedhq_basis();
+ }
+ 
+ static av_cold int speedhq_decode_init(AVCodecContext *avctx)
+@@ -876,6 +1064,22 @@ static av_cold int speedhq_decode_init(AVCodecContext *avctx)
+         return AVERROR_INVALIDDATA;
+     }
+ 
++    if (s->high_precision) {
++        if (s->subsampling == SHQ_SUBSAMPLING_444 ||
++            s->alpha_type == SHQ_RLE_ALPHA) {
++            av_log(avctx, AV_LOG_ERROR,
++                   "High precision output is only available for SHQ0, SHQ2 and SHQ7\n");
++            return AVERROR(EINVAL);
++        }
++        if (s->subsampling == SHQ_SUBSAMPLING_420)
++            avctx->pix_fmt = AV_PIX_FMT_YUV420P16;
++        else if (s->alpha_type == SHQ_NO_ALPHA)
++            avctx->pix_fmt = AV_PIX_FMT_YUV422P16;
++        else
++            avctx->pix_fmt = AV_PIX_FMT_YUVA422P16;
++        avctx->bits_per_raw_sample = 11;
++    }
++
+     /* This matches what NDI's RGB -> Y'CbCr 4:2:2 converter uses. */
+     avctx->colorspace = AVCOL_SPC_BT470BG;
+     avctx->chroma_sample_location = AVCHROMA_LOC_CENTER;
+@@ -883,11 +1087,26 @@ static av_cold int speedhq_decode_init(AVCodecContext *avctx)
+     return 0;
+ }
+ 
++static const AVOption speedhq_options[] = {
++    { "high_precision", "keep the full 11-bit precision of the IDCT output",
++        offsetof(SHQContext, high_precision), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1,
++        AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM },
++    { NULL }
++};
++
++static const AVClass speedhq_class = {
++    .class_name = "SpeedHQ decoder",
++    .item_name  = av_default_item_name,
++    .option     = speedhq_options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
+ const FFCodec ff_speedhq_decoder = {
+     .p.name         = "speedhq",
+     CODEC_LONG_NAME("NewTek SpeedHQ"),
+     .p.type         = AVMEDIA_TYPE_VIDEO,
+     .p.id           = AV_CODEC_ID_SPEEDHQ,
++    .p.priv_class   = &speedhq_class,
+     .priv_data_size = sizeof(SHQContext),
+     .init           = speedhq_decode_init,
+     FF_CODEC_DECODE_CB(speedhq_decode_frame),
+-- 
+2.54.0 (Apple Git-157)

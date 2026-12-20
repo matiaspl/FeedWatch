@@ -1,3 +1,4 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.ndi;
 
 import androidx.annotation.StringRes;

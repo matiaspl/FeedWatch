@@ -1,4 +1,5 @@
-#include "ndi-wrapper.h"
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
+#include <jni.h>
 
 #include <android/log.h>
 #include <oboe/Oboe.h>
@@ -10,7 +11,6 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -62,8 +62,6 @@ const double LEVEL_AVERAGE_CALLBACKS = 100;
 
 // stereo frames, a power of two: ~1.4 s at 48 kHz
 const int32_t RING_FRAMES = 1 << 16;
-
-const uint32_t CAPTURE_TIMEOUT_MS = 50;
 
 int64_t monotonicNanos() {
     timespec ts{};
@@ -207,7 +205,7 @@ std::mutex measuredClocksLock;
 std::unordered_map<std::string, double> measuredClocks;
 
 /**
- * Plays the audio of an NDI source. A receiver of its own (audio only) feeds a jitter buffer on a capture thread,
+ * Plays the audio of an NDI source. The shared receiver feeds a jitter buffer on a capture thread,
  * so a late packet only changes how full the buffer is. The output's data callback plays it back with a resampler
  * that converts to the device rate, follows the measured clock difference between sender and device and trims the
  * rate slightly to hold the buffer at its target.
@@ -217,28 +215,19 @@ std::unordered_map<std::string, double> measuredClocks;
  */
 class AudioPlayer : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
 public:
-    AudioPlayer(const char *sourceName, const char *urlAddress)
-            : sourceName(sourceName ? sourceName : ""), urlAddress(urlAddress ? urlAddress : "") {
-        NDIlib_recv_create_v3_t create;
-        std::memset(&create, 0, sizeof(create));
-        create.color_format = NDIlib_recv_color_format_fastest;
-        create.bandwidth = NDIlib_recv_bandwidth_audio_only;
-        create.allow_video_fields = false;
-        receiver = NDIlib_recv_create_v3(&create);
-    }
+    explicit AudioPlayer(const char *name) : sourceName(name ? name : "") {}
+    ~AudioPlayer() { stop(); }
 
-    ~AudioPlayer() {
-        stop();
-        if (receiver) {
-            NDIlib_recv_destroy(receiver);
-        }
+    void push(const float *left, const float *right, int count, int rate) {
+        std::lock_guard<std::mutex> guard(lock);
+        if (stopped || count <= 0 || rate <= 0) return;
+        receivedSampleRate.store(rate, std::memory_order_release);
+        receivedFrames.fetch_add(count, std::memory_order_relaxed);
+        dropped.fetch_add(ring.write(left, right, count, gain.load(std::memory_order_relaxed)));
     }
 
     bool start() {
         std::lock_guard<std::mutex> guard(lock);
-        if (!receiver) {
-            return false;
-        }
         stopped = false;
         if (!stream && !clockMeasured) {
             std::lock_guard<std::mutex> clocksGuard(measuredClocksLock);
@@ -248,7 +237,6 @@ public:
                 clockRemembered = true;
             }
         }
-        startCaptureLocked();
         return openLocked();
     }
 
@@ -260,7 +248,6 @@ public:
             stream->close();
             stream.reset();
         }
-        stopCaptureLocked();
         if (clockMeasured) {
             std::lock_guard<std::mutex> clocksGuard(measuredClocksLock);
             measuredClocks[sourceName] = clockDifference;
@@ -465,12 +452,7 @@ public:
         targetMs = bufferTargetMs.load(std::memory_order_relaxed);
         bufferedMs = bufferedMillis.load(std::memory_order_relaxed);
         underrunCount = underruns.load(std::memory_order_relaxed);
-        NDIlib_recv_performance_t dropped;
-        std::memset(&dropped, 0, sizeof(dropped));
-        if (receiver) {
-            NDIlib_recv_get_performance(receiver, nullptr, &dropped);
-        }
-        droppedFrames = dropped.audio_frames;
+        droppedFrames = dropped.load();
     }
 
     /**
@@ -538,52 +520,6 @@ private:
         }
     }
 
-    void startCaptureLocked() {
-        if (capturing.exchange(true)) {
-            return;
-        }
-        NDIlib_source_t source;
-        std::memset(&source, 0, sizeof(source));
-        source.p_ndi_name = sourceName.c_str();
-        source.p_url_address = urlAddress.empty() ? nullptr : urlAddress.c_str();
-        NDIlib_recv_connect(receiver, &source);
-
-        captureThread = std::thread(&AudioPlayer::captureLoop, this);
-    }
-
-    void stopCaptureLocked() {
-        if (!capturing.exchange(false)) {
-            return;
-        }
-        if (captureThread.joinable()) {
-            captureThread.join();
-        }
-        NDIlib_recv_connect(receiver, nullptr);
-    }
-
-    void captureLoop() {
-        while (capturing.load(std::memory_order_relaxed)) {
-            NDIlib_audio_frame_v3_t frame;
-            std::memset(&frame, 0, sizeof(frame));
-            NDIlib_frame_type_e type = NDIlib_recv_capture_v3(receiver, nullptr, &frame, nullptr, CAPTURE_TIMEOUT_MS);
-            if (type != NDIlib_frame_type_audio) {
-                continue;
-            }
-
-            if (frame.p_data && frame.no_channels > 0 && frame.no_samples > 0 && frame.sample_rate > 0) {
-                // the buffer counts samples at the sender's rate
-                receivedSampleRate.store(frame.sample_rate, std::memory_order_release);
-                receivedFrames.fetch_add(frame.no_samples, std::memory_order_relaxed);
-                // planar float: one block of samples per channel
-                const auto *left = reinterpret_cast<const float *>(frame.p_data);
-                const float *right = frame.no_channels > 1
-                        ? reinterpret_cast<const float *>(frame.p_data + frame.channel_stride_in_bytes) : left;
-                ring.write(left, right, frame.no_samples, gain.load(std::memory_order_relaxed));
-            }
-            NDIlib_recv_free_audio_v3(receiver, &frame);
-        }
-    }
-
     bool openLocked() {
         if (stream) {
             return true;
@@ -635,16 +571,10 @@ private:
     }
 
     const std::string sourceName;
-    const std::string urlAddress;
-    NDIlib_recv_instance_t receiver = nullptr;
-
-    // guards stream, which the error callback replaces on its own thread, and the capture thread
     std::mutex lock;
     std::shared_ptr<oboe::AudioStream> stream;
     bool stopped = true;
 
-    std::atomic<bool> capturing{false};
-    std::thread captureThread;
     std::atomic<int32_t> receivedSampleRate{0};
     std::atomic<int64_t> receivedFrames{0};
     RingBuffer ring;
@@ -675,6 +605,7 @@ private:
     std::atomic<int32_t> bufferMaxMs{BUFFER_MAX_MS};
     std::atomic<int32_t> bufferedMillis{0};
     std::atomic<int64_t> underruns{0};
+    std::atomic<int64_t> dropped{0};
 
     std::atomic<float> peakLeft{0.f};
     std::atomic<float> peakRight{0.f};
@@ -694,12 +625,11 @@ private:
 
 extern "C" {
     JNIEXPORT jlong JNICALL
-    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_create(JNIEnv *env, jclass jClazz, jstring jName, jstring jUrlAddress) {
+    Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_create(JNIEnv *env, jclass jClazz, jstring jName) {
         const char *name = jName ? env->GetStringUTFChars(jName, nullptr) : nullptr;
-        const char *url = jUrlAddress ? env->GetStringUTFChars(jUrlAddress, nullptr) : nullptr;
-        auto *player = new AudioPlayer(name, url);
+        auto *player = new AudioPlayer(name);
         if (name) env->ReleaseStringUTFChars(jName, name);
-        if (url) env->ReleaseStringUTFChars(jUrlAddress, url);
+
         return (jlong) player;
     }
 
@@ -757,4 +687,11 @@ extern "C" {
     Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_outputLatencyNanos(JNIEnv *env, jclass jClazz, jlong pPlayer) {
         return reinterpret_cast<AudioPlayer *>(pPlayer)->outputLatencyNanos();
     }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_de_daubli_feedwatch_ndi_NdiAudioPlayer_push(JNIEnv *env, jclass, jlong handle, jobject planes, jint count, jint rate) {
+    auto left = static_cast<float *>(env->GetDirectBufferAddress(planes));
+    if (left && count > 0 && count * 8LL <= env->GetDirectBufferCapacity(planes))
+        reinterpret_cast<AudioPlayer *>(handle)->push(left, left + count, count, rate);
 }

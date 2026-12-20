@@ -1,6 +1,8 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch;
 
 import android.app.PictureInPictureParams;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.content.pm.ActivityInfo;
@@ -33,8 +35,6 @@ import de.daubli.feedwatch.ndi.NdiAudioLevel;
 import de.daubli.feedwatch.ndi.NdiDiscoveryManager;
 import de.daubli.feedwatch.ndi.NdiSource;
 import de.daubli.feedwatch.ndi.StreamNDIVideoRunner;
-import de.daubli.feedwatch.ptz.PtzControl;
-import de.daubli.feedwatch.ptz.PtzMode;
 import de.daubli.feedwatch.settings.SettingsStore;
 import de.daubli.feedwatch.sources.VideoSource;
 import de.daubli.feedwatch.uvc.StreamUvcVideoRunner;
@@ -43,6 +43,9 @@ import de.daubli.feedwatch.view.SystemInsets;
 import de.daubli.feedwatch.view.hud.AudioMeterMode;
 import de.daubli.feedwatch.view.hud.AudioMeterView;
 import de.daubli.feedwatch.view.hud.LockButton;
+import org.json.JSONException;
+import org.json.JSONObject;
+import de.daubli.feedwatch.stats.StreamStats;
 import de.daubli.feedwatch.view.hud.StreamStatsPopup;
 import de.daubli.feedwatch.view.hud.ToolSettingsPopup;
 import de.daubli.feedwatch.view.overlays.focusassist.FocusPeakingColor;
@@ -50,8 +53,6 @@ import de.daubli.feedwatch.view.overlays.framehelper.FrameLines;
 import de.daubli.feedwatch.view.overlays.framehelper.FramingGrid;
 import de.daubli.feedwatch.view.overlays.framehelper.GuideColor;
 import de.daubli.feedwatch.view.overlays.framehelper.SafeArea;
-import de.daubli.feedwatch.view.overlays.ptz.PtzGestureView;
-import de.daubli.feedwatch.view.overlays.ptz.PtzPadView;
 import de.daubli.feedwatch.view.overlays.vectorscope.VectorscopeMode;
 import de.daubli.feedwatch.view.overlays.vectorscope.VectorscopeZoom;
 import de.daubli.feedwatch.view.overlays.waveform.WaveformMode;
@@ -133,9 +134,6 @@ public class StreamVideoActivity extends AppCompatActivity {
     private float lastFrameRate = -1f;
 
     private String lastFormat;
-
-    // camera control is on, through the buttons or gestures
-    private boolean ptzActive;
 
     // the touch lock exists only for a touchscreen, a TV remote cannot press anything by accident
     private boolean lockAvailable;
@@ -225,7 +223,9 @@ public class StreamVideoActivity extends AppCompatActivity {
         }
         setIntent(intent);
         if (videoSource != null && source.getClass() == videoSource.getClass()
-                && source.getSourceName().equals(videoSource.getSourceName())) {
+                && (source instanceof NdiSource
+                        ? source.getStableKey().equals(videoSource.getStableKey())
+                        : source.getSourceName().equals(videoSource.getSourceName()))) {
             // the same source again only shows which one is on
             if (!isPopupShowing()) {
                 showMenuAndScheduleHide();
@@ -284,7 +284,6 @@ public class StreamVideoActivity extends AppCompatActivity {
         initializeWaveformButton();
         initializeVectorscopeButton();
         initializeTallyButton();
-        initializePtzButton();
         initializeAudioButton();
         initializeStatsButton();
         initializeCloseButton();
@@ -335,8 +334,7 @@ public class StreamVideoActivity extends AppCompatActivity {
         View[] views = {viewBinding.sourceTypeBadge, viewBinding.sourceNameText, viewBinding.lowBandwidthChip,
                 viewBinding.tallyChip, viewBinding.resolutionChip, viewBinding.fpsChip, viewBinding.statsButton, viewBinding.formatChip,
                 viewBinding.gridButton, viewBinding.zebraButton, viewBinding.focusAssistButton,
-                viewBinding.waveformButton, viewBinding.vectorscopeButton, viewBinding.tallyButton, viewBinding.ptzButton,
-                viewBinding.audioMeterView, viewBinding.audioMeterSpace};
+                viewBinding.waveformButton, viewBinding.vectorscopeButton, viewBinding.tallyButton, viewBinding.audioMeterView, viewBinding.audioMeterSpace};
         for (View view : views) {
             view.setVisibility(View.GONE);
         }
@@ -487,7 +485,7 @@ public class StreamVideoActivity extends AppCompatActivity {
         if (locked) {
             dismissToolSettings();
             dismissStats();
-            // a finger still on the PTZ pad or a scope would otherwise never be lifted for it
+            // a finger still on a scope would otherwise never be lifted for it
             cancelTouches();
             hideMenuNow();
             showLock();
@@ -649,10 +647,6 @@ public class StreamVideoActivity extends AppCompatActivity {
             }
             return true;
         }
-        // on a TV the remote steers the camera while the control is on, back ends it
-        if (ptzActive && !isPopupShowing() && viewBinding.ptzPadView.handleKey(event)) {
-            return true;
-        }
         if (event.getAction() == KeyEvent.ACTION_DOWN && isNavigationKey(event.getKeyCode())) {
             // the first key only brings up the HUD, like the first tap
             if (!hudShown) {
@@ -675,13 +669,6 @@ public class StreamVideoActivity extends AppCompatActivity {
             return;
         }
         if (dismissToolSettings() || dismissStats()) {
-            return;
-        }
-        // the remote steers the camera, back gives it back to the HUD
-        if (ptzActive && SettingsStore.isTv()) {
-            setPtzActive(false);
-            lastHudFocus = viewBinding.ptzButton;
-            showHudForKeys();
             return;
         }
         // with a remote, back hides the HUD first, like the tap on the picture does
@@ -1068,165 +1055,6 @@ public class StreamVideoActivity extends AppCompatActivity {
         });
     }
 
-    private void initializePtzButton() {
-        viewBinding.ptzButton.setOnClickListener(view -> {
-            extendMenuTimeout();
-            setPtzActive(!ptzActive);
-        });
-        viewBinding.ptzButton.setOnLongClickListener(view -> {
-            showPtzSettings();
-            return true;
-        });
-
-        viewBinding.ptzPadView.setListener(new PtzPadView.Listener() {
-
-            @Override
-            public void onPanTilt(float pan, float tilt) {
-                float speed = ptzSpeed();
-                PtzControl control = ptzControl();
-                if (control != null) {
-                    control.panTilt(pan * speed, tilt * speed);
-                }
-            }
-
-            @Override
-            public void onZoom(float direction) {
-                PtzControl control = ptzControl();
-                if (control != null) {
-                    control.zoom(direction * ptzSpeed());
-                }
-            }
-
-            @Override
-            public void onFocus(float direction) {
-                PtzControl control = ptzControl();
-                if (control != null) {
-                    control.focus(direction * ptzSpeed());
-                }
-            }
-
-            @Override
-            public void onAutoFocus() {
-                PtzControl control = ptzControl();
-                if (control != null) {
-                    control.autoFocus();
-                }
-            }
-        });
-
-        SettingsStore settingsStore = new SettingsStore();
-        // a TV has no touch, its remote steers with the pad
-        viewBinding.ptzPadView.setKeyMode(SettingsStore.isTv());
-        viewBinding.ptzPadView.setPlacement(settingsStore.getPtzPadX(), settingsStore.getPtzPadY());
-        viewBinding.ptzPadView.setOnPlacementChangedListener(
-                (x, y) -> new SettingsStore().setPtzPadPlacement(x, y));
-
-        viewBinding.ptzGestureView.setListener(new PtzGestureView.Listener() {
-
-            @Override
-            public void onPanTilt(float pan, float tilt) {
-                float speed = ptzSpeed();
-                PtzControl control = ptzControl();
-                if (control != null) {
-                    control.panTilt(pan * speed, tilt * speed);
-                }
-            }
-
-            @Override
-            public void onZoom(float speed) {
-                PtzControl control = ptzControl();
-                if (control != null) {
-                    control.zoom(speed * ptzSpeed());
-                }
-            }
-
-            @Override
-            public void onAutoFocus() {
-                PtzControl control = ptzControl();
-                if (control != null) {
-                    control.autoFocus();
-                }
-            }
-
-            @Override
-            public void onTap() {
-                onScreenTapped();
-            }
-        });
-    }
-
-    @Nullable
-    private PtzControl ptzControl() {
-        return runner != null ? runner.getPtzControl() : null;
-    }
-
-    /** The top speed set by the user, 0..1. */
-    private float ptzSpeed() {
-        return new SettingsStore().getPtzSpeed() / 100f;
-    }
-
-    /**
-     * Turns camera control on or off, in the mode chosen in its settings.
-     */
-    private void setPtzActive(boolean active) {
-        if (!active) {
-            // a move held while switching off would go on
-            viewBinding.ptzPadView.release();
-            viewBinding.ptzGestureView.release();
-            PtzControl control = ptzControl();
-            if (control != null) {
-                control.stop();
-            }
-        }
-        ptzActive = active;
-        viewBinding.ptzButton.setActivated(active);
-        PtzMode mode = new SettingsStore().getPtzMode();
-        viewBinding.ptzPadView.setVisibility(active && mode == PtzMode.PAD ? View.VISIBLE : View.GONE);
-        viewBinding.ptzGestureView.setVisibility(active && mode == PtzMode.GESTURES ? View.VISIBLE : View.GONE);
-        if (active && SettingsStore.isTv() && hudShown) {
-            // the keys steer now, the HUD would only cover the picture
-            hideMenuNow();
-        }
-    }
-
-    private void showPtzSettings() {
-        SettingsStore settingsStore = new SettingsStore();
-        PtzMode[] modes = PtzMode.values();
-
-        List<ToolSettingsPopup.Choice> choices = new ArrayList<>();
-        for (PtzMode mode : modes) {
-            choices.add(ToolSettingsPopup.Choice.text(getString(mode.getLabel())));
-        }
-
-        ToolSettingsPopup popup = new ToolSettingsPopup(this, getString(R.string.ptz_settings_title));
-        // a TV has no touch for gestures, its remote always steers with the pad
-        if (!SettingsStore.isTv()) {
-            popup.addChoices(getString(R.string.ptz_settings_mode), choices, settingsStore.getPtzMode().ordinal(),
-                    index -> {
-                        settingsStore.setPtzMode(modes[index]);
-                        // switching the mode means using it
-                        setPtzActive(false);
-                        setPtzActive(true);
-                    });
-        }
-        popup.addSlider(getString(R.string.ptz_settings_speed), 10, 100, settingsStore.getPtzSpeed(),
-                value -> getString(R.string.percent_value, value), settingsStore::setPtzSpeed);
-        showToolSettings(popup, viewBinding.ptzButton);
-    }
-
-    /**
-     * Called on the main thread when the source tells whether it can be steered.
-     */
-    public void onPtzSupported(boolean supported) {
-        if (viewerMode) {
-            return;
-        }
-        viewBinding.ptzButton.setVisibility(supported ? View.VISIBLE : View.GONE);
-        if (!supported && ptzActive) {
-            setPtzActive(false);
-        }
-    }
-
     private void initializeAudioButton() {
         SettingsStore store = new SettingsStore();
         audioMeterMode = store.getAudioMeterMode();
@@ -1273,14 +1101,7 @@ public class StreamVideoActivity extends AppCompatActivity {
         showAudioEnabled(store.isAudioEnabled());
         viewBinding.audioButton.setOnClickListener(view -> {
             extendMenuTimeout();
-            SettingsStore settingsStore = new SettingsStore();
-
-            boolean enabled = !settingsStore.isAudioEnabled();
-            settingsStore.setAudioEnabled(enabled);
-            showAudioEnabled(enabled);
-            if (runner != null) {
-                runner.setAudioEnabled(enabled);
-            }
+            setAudioEnabled(!audioEnabled);
         });
         viewBinding.audioButton.setOnLongClickListener(view -> {
             // a USB source's audio has no NDI level, and the viewer mode has no meter
@@ -1314,7 +1135,7 @@ public class StreamVideoActivity extends AppCompatActivity {
     private void addNdiAudioLevelSettings(ToolSettingsPopup popup) {
         SettingsStore settingsStore = new SettingsStore();
         NdiAudioLevel[] levels = NdiAudioLevel.values();
-        String sourceName = videoSource.getSourceName();
+        String sourceName = ((NdiSource) videoSource).getAudioLevelKey();
 
         List<ToolSettingsPopup.Choice> choices = new ArrayList<>();
         for (NdiAudioLevel level : levels) {
@@ -1458,14 +1279,14 @@ public class StreamVideoActivity extends AppCompatActivity {
     private void initHud() {
         boolean isUvc = videoSource instanceof UVCSource;
 
-        viewBinding.sourceTypeBadge.setText(isUvc ? R.string.badge_usb : R.string.badge_ndi);
+        boolean isOmt = videoSource instanceof NdiSource && ((NdiSource) videoSource).isOmt();
+        viewBinding.sourceTypeBadge.setText(isUvc ? R.string.badge_usb : isOmt ? R.string.badge_omt : R.string.badge_ndi);
         viewBinding.sourceTypeBadge.setBackgroundResource(isUvc ? R.drawable.bg_badge_usb : R.drawable.bg_badge_ndi);
         viewBinding.sourceNameText.setText(videoSource != null ? videoSource.getSourceName() : null);
 
         // tally only exists for NDI sources
         viewBinding.tallyChip.setVisibility(isUvc ? View.GONE : View.VISIBLE);
-        viewBinding.lowBandwidthChip.setVisibility(
-                !isUvc && new SettingsStore().isLowBandwidthModeEnabled() ? View.VISIBLE : View.GONE);
+        updateNdiBandwidthChip();
 
         if (isUvc) {
             viewBinding.resolutionChip.setOnClickListener(view -> {
@@ -1475,6 +1296,37 @@ public class StreamVideoActivity extends AppCompatActivity {
         }
     }
 
+    private void updateNdiBandwidthChip() {
+        boolean available = videoSource instanceof NdiSource && !((NdiSource) videoSource).isOmt();
+        viewBinding.lowBandwidthChip.setVisibility(available ? View.VISIBLE : View.GONE);
+        if (!available) {
+            viewBinding.lowBandwidthChip.setOnClickListener(null);
+            return;
+        }
+        onNdiBandwidthChanged(new SettingsStore().getNdiBandwidthMode() == SettingsStore.BANDWIDTH_LOW);
+        viewBinding.lowBandwidthChip.setContentDescription(getString(R.string.ndi_bandwidth_picker));
+        viewBinding.lowBandwidthChip.setOnClickListener(v -> {
+            extendMenuTimeout();
+            if (!(runner instanceof StreamNDIVideoRunner)) return;
+            String[] options = {getString(R.string.ndi_bandwidth_auto), getString(R.string.ndi_bandwidth_high),
+                    getString(R.string.ndi_bandwidth_low)};
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.ndi_bandwidth_picker)
+                    .setSingleChoiceItems(options, new SettingsStore().getNdiBandwidthMode(), (dialog, which) -> {
+                        dialog.dismiss();
+                        if (runner instanceof StreamNDIVideoRunner)
+                            ((StreamNDIVideoRunner) runner).setBandwidthMode(which);
+                    })
+                    .setPositiveButton(android.R.string.cancel, null)
+                    .setOnDismissListener(dialog -> extendMenuTimeout())
+                    .show();
+        });
+    }
+
+    public void onNdiBandwidthChanged(boolean low) {
+        viewBinding.lowBandwidthChip.setText(low ? R.string.hud_low_bandwidth : R.string.hud_high_bandwidth);
+    }
+
     /**
      * Called on the main thread by the stream runner for every rendered frame.
      *
@@ -1482,6 +1334,10 @@ public class StreamVideoActivity extends AppCompatActivity {
      */
     public void onVideoFormat(int width, int height, float frameRate, String format) {
         videoReceived = true;
+        if (viewerMode) {
+            lastFrameRate = frameRate;
+            lastFormat = format;
+        }
         if (width != lastVideoWidth || height != lastVideoHeight) {
             lastVideoWidth = width;
             lastVideoHeight = height;
@@ -1521,6 +1377,8 @@ public class StreamVideoActivity extends AppCompatActivity {
      * Called on the main thread whenever the NDI tally state is received.
      */
     public void onTallyState(boolean onProgram, boolean onPreview) {
+        program = onProgram;
+        preview = onPreview;
         TextView chip = viewBinding.tallyChip;
         if (onProgram) {
             chip.setText(R.string.hud_tally_program);
@@ -1601,6 +1459,61 @@ public class StreamVideoActivity extends AppCompatActivity {
 
     private void initializeCloseButton() {
         viewBinding.closeButton.setOnClickListener(view -> closeVideoActivity());
+    }
+
+    private boolean program, preview;
+
+    void describeStream(JSONObject status) throws JSONException {
+        SettingsStore settings = new SettingsStore();
+        status.put("source", videoSource == null ? JSONObject.NULL : ControlApi.source(videoSource))
+                .put("closing", closing).put("videoReceived", videoReceived).put("audioReceived", audioReceived)
+                .put("width", lastVideoWidth).put("height", lastVideoHeight)
+                .put("fps", lastFrameRate > 0 ? lastFrameRate : JSONObject.NULL)
+                .put("format", lastFormat == null ? JSONObject.NULL : lastFormat)
+                .put("program", program).put("preview", preview).put("audio", audioEnabled)
+                .put("viewerMode", viewerMode).put("zebra", settings.isZebraEnabled())
+                .put("focus", settings.isFocusAssistEnabled()).put("grid", settings.isFramingHelperOverlayEnabled())
+                .put("waveform", settings.isWaveformEnabled()).put("vectorscope", settings.isVectorscopeEnabled());
+        StreamStats stats = new StreamStats();
+        if (runner != null && !closing) runner.collectStats(stats);
+        JSONObject rows = new JSONObject();
+        for (StreamStats.Row row : stats.getRows()) {
+            rows.put(getResources().getResourceEntryName(row.label), row.value);
+        }
+        status.put("stats", rows);
+    }
+
+    boolean playRemote(NdiSource source) {
+        if (closing || !(videoSource instanceof NdiSource)) return false;
+        if (!source.getStableKey().equals(videoSource.getStableKey())) switchNdiSource(source);
+        return true;
+    }
+
+    private void setAudioEnabled(boolean enabled) {
+        new SettingsStore().setAudioEnabled(enabled);
+        showAudioEnabled(enabled);
+        if (runner != null) runner.setAudioEnabled(enabled);
+    }
+
+    boolean control(String path) {
+        if (closing) return false;
+        if (path.equals("/v1/stop")) {
+            closeVideoActivity();
+            return true;
+        }
+        boolean enabled = path.endsWith("/on");
+        String tool = path.split("/")[2];
+        if (viewerMode && !tool.equals("audio")) return false;
+        switch (tool) {
+            case "audio": setAudioEnabled(enabled); break;
+            case "focus": setFocusAssistEnabled(enabled); break;
+            case "grid": setFramingHelperEnabled(enabled); break;
+            case "zebra": setZebraEnabled(enabled); break;
+            case "waveform": setWaveformEnabled(enabled); break;
+            case "vectorscope": setVectorscopeEnabled(enabled); break;
+            default: return false;
+        }
+        return true;
     }
 
     private void closeVideoActivity() {
@@ -1719,8 +1632,6 @@ public class StreamVideoActivity extends AppCompatActivity {
         super.onPause();
         dismissToolSettings();
         dismissStats();
-        // the camera must not keep moving once the stream is gone
-        setPtzActive(false);
 
         // In the floating window, or next to another app that has the focus, the stream stays on screen.
         // Should the window go away, onStop stops it. A stream that can float keeps running too: when the app is
@@ -1901,8 +1812,6 @@ public class StreamVideoActivity extends AppCompatActivity {
     private void enterPictureOnly() {
         dismissToolSettings();
         dismissStats();
-        // the window takes no touches, the camera must not keep moving
-        setPtzActive(false);
         menuHandler.removeCallbacks(hideMenuCallback);
         if (hideLockCallback != null) {
             menuHandler.removeCallbacks(hideLockCallback);
@@ -1958,47 +1867,17 @@ public class StreamVideoActivity extends AppCompatActivity {
     }
 
     /**
-     * @return true while the stream is on screen, or plays its audio with the screen off
-     */
-    boolean isShowingStream() {
-        return playingInBackground || getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED);
-    }
-
-    /**
-     * Called on the main thread when a controller connected the advertised NDI receiver to another source, or with
-     * null when it disconnected it.
-     */
-    void onRemoteSource(@Nullable String sourceName) {
-        if (sourceName == null) {
-            // a USB source does not use the receiver
-            if (videoSource instanceof NdiSource) {
-                closeVideoActivity();
-            }
-            return;
-        }
-        NdiSource source = new NdiSource(sourceName, null);
-        if (!(videoSource instanceof NdiSource)) {
-            // the NDI source replaces the USB one
-            finish();
-            MainActivity.openRemoteSource(this, source);
-            return;
-        }
-        if (sourceName.equals(videoSource.getSourceName())) {
-            return;
-        }
-        switchNdiSource(source);
-    }
-
-    /**
      * Shows another NDI source in place of the current one, keeping the screen and its tools.
      */
     private void switchNdiSource(NdiSource source) {
         String sourceName = source.getSourceName();
         videoSource = source;
+        updateNdiBandwidthChip();
         // a new runner, e.g. after the screen was off, connects to it as well
         MainActivity.selectVideoSource(source);
+        viewBinding.sourceTypeBadge.setText(source.isOmt() ? R.string.badge_omt : R.string.badge_ndi);
         viewBinding.sourceNameText.setText(sourceName);
-        showNoSignal();
+        onStreamSignalLost();
         // the level shown there is the previous source's
         if (toolSettingsPopup != null && toolSettingsPopup == audioSettingsPopup) {
             dismissToolSettings();
@@ -2019,7 +1898,7 @@ public class StreamVideoActivity extends AppCompatActivity {
     /**
      * Forgets the previous source's format, until the new one sends a picture or audio.
      */
-    private void showNoSignal() {
+    public void onStreamSignalLost() {
         videoReceived = false;
         audioReceived = false;
         audioOnlyShown = false;

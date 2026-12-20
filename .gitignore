@@ -8,3 +8,8 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local captures, build trees and proprietary SDKs
+/artifacts/
+/ffbuild/
+/sdk/

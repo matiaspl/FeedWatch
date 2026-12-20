@@ -1,7 +1,6 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch;
 
-import androidx.annotation.Nullable;
-import de.daubli.feedwatch.ptz.PtzControl;
 import de.daubli.feedwatch.ndi.NdiAudioLevel;
 import de.daubli.feedwatch.stats.StreamStats;
 
@@ -36,13 +35,5 @@ public interface StreamVideoRunner {
      * Adds the current statistics of the stream. Called on the main thread while they are shown.
      */
     default void collectStats(StreamStats stats) {
-    }
-
-    /**
-     * @return the camera control of the source, or null if it can't be steered. Called on the main thread.
-     */
-    @Nullable
-    default PtzControl getPtzControl() {
-        return null;
     }
 }

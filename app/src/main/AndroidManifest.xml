@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified for FeedWatch by the matiaspl fork (application and package identity). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
 		  xmlns:tools="http://schemas.android.com/tools">
 	<!-- not required, so it also installs on Android TV: NDI works without USB and touch -->
@@ -7,6 +8,7 @@
 	<uses-feature android:name="android.software.leanback" android:required="false"/>
 	<uses-feature android:name="android.hardware.camera" android:required="false"/>
 	<uses-permission android:name="android.permission.INTERNET"/>
+	<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
 	<uses-permission android:name="android.permission.CAMERA"/>
 	<uses-permission android:name="android.permission.RECORD_AUDIO"/>
 	<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
@@ -75,7 +77,7 @@
 				android:theme="@style/Theme.FeedWatch"
 		/>
 		<activity
-				android:name="de.daubli.feedwatch.LicensesActivity"
+				android:name=".LicensesActivity"
 				android:exported="false"
 				android:theme="@style/Theme.FeedWatch"
 		/>

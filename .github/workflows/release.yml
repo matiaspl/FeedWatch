@@ -4,9 +4,18 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -15,6 +24,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Check release tag matches app version
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^[[:space:]]*versionName "\([^"]*\)".*/\1/p' app/build.gradle)
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
+            echo "Tag $RELEASE_TAG does not match app version v$VERSION" >&2
+            exit 1
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -40,55 +60,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build unzip wget
 
-      - name: Cache NDI Android SDK
-        id: cache-ndi
-        uses: actions/cache@v4
-        with:
-          path: "NDI SDK*"
-          key: ${{ runner.os }}-ndi-android-v6
-
-      - name: Setup NDI Android SDK
-        if: steps.cache-ndi.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-
-          wget https://downloads.ndi.tv/SDK/NDI_SDK_Android/Install_NDI_SDK_v6_Android.tar.gz
-          tar -xvf Install_NDI_SDK_v6_Android.tar.gz
-
-          chmod +x Install_NDI_SDK_v6_Android.sh
-          sed -i 's/read -p/cat/g' Install_NDI_SDK_v6_Android.sh
-
-          PAGER=cat REPLY=y ./Install_NDI_SDK_v6_Android.sh
-
-          rm -f Install_NDI_SDK_v6_Android.tar.gz
-          rm -f Install_NDI_SDK_v6_Android.sh
-
-      - name: Copy NDI Android files into project
-        run: |
-          set -euo pipefail
-
-          NDI_DIR="$(find "$GITHUB_WORKSPACE" -type d -name 'NDI SDK for Android' | head -n 1)"
-
-          echo "NDI_DIR=$NDI_DIR"
-
-          if [ -z "$NDI_DIR" ]; then
-            echo "NDI SDK for Android directory not found"
-            find "$GITHUB_WORKSPACE" -maxdepth 3 -type d
-            exit 1
-          fi
-
-          mkdir -p app/src/main/cpp/include
-          mkdir -p app/src/main/jniLibs
-
-          cp -R "$NDI_DIR/include/"* app/src/main/cpp/include/
-          cp -R "$NDI_DIR/lib/"* app/src/main/jniLibs/
-
-          echo "Copied NDI headers:"
-          ls -la app/src/main/cpp/include
-
-          echo "Copied NDI libraries:"
-          find app/src/main/jniLibs -type f -name "*.so" -print
-
       - name: Grant execute permission for Gradle
         run: chmod +x gradlew
 
@@ -98,21 +69,27 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
 
-      - name: Validate signing secrets
+      - name: Prepare signing
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-
-          test -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}"
-          test -n "${{ secrets.ANDROID_KEY_ALIAS }}"
-          test -n "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}"
-          test -n "${{ secrets.ANDROID_KEY_PASSWORD }}"
-
-      - name: Decode Android signing keystore
-        run: |
-          set -euo pipefail
-          set +x
-
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > release.keystore
+          if [ -z "$KEYSTORE_BASE64$KEY_ALIAS$KEYSTORE_PASSWORD$KEY_PASSWORD" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets are unavailable. The release will remain a draft."
+            exit 0
+          fi
+          test -n "$KEYSTORE_BASE64"
+          test -n "$KEY_ALIAS"
+          test -n "$KEYSTORE_PASSWORD"
+          test -n "$KEY_PASSWORD"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
 
       - name: Build unsigned release APK
         run: ./gradlew assembleRelease
@@ -121,6 +98,7 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
 
       - name: Sign release APK
+        if: steps.signing.outputs.enabled == 'true'
         env:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -129,7 +107,7 @@ jobs:
           set -euo pipefail
           set +x
 
-          VERSION="${GITHUB_REF_NAME//\//-}"
+          VERSION="${RELEASE_TAG//\//-}"
           BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
 
           UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
@@ -147,24 +125,38 @@ jobs:
 
           "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
 
-      - name: Generate and log APK checksum
+      - name: Prepare APK and checksum
+        env:
+          SIGNING_ENABLED: ${{ steps.signing.outputs.enabled }}
         run: |
           set -euo pipefail
-
-          VERSION="${GITHUB_REF_NAME//\//-}"
-          APK="app/build/outputs/apk/release/feedwatch-$VERSION.apk"
-
-          echo "APK file: $APK"
-          echo "SHA256 checksum:"
+          cd app/build/outputs/apk/release
+          if [ "$SIGNING_ENABLED" = true ]; then
+            APK="feedwatch-$RELEASE_TAG.apk"
+          else
+            APK="feedwatch-$RELEASE_TAG-unsigned.apk"
+            cp app-release-unsigned.apk "$APK"
+          fi
           sha256sum "$APK" | tee apk.sha256
+
+      - name: Upload APK and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: feedwatch-${{ env.RELEASE_TAG }}
+          path: |
+            app/build/outputs/apk/release/feedwatch-*.apk
+            app/build/outputs/apk/release/apk.sha256
+          if-no-files-found: error
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
+          name: ${{ env.RELEASE_TAG }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: ${{ steps.signing.outputs.enabled != 'true' }}
           files: |
-            app/build/outputs/apk/release/feedwatch-${{ github.ref_name }}.apk
-            apk.sha256
+            app/build/outputs/apk/release/feedwatch-*.apk
+            app/build/outputs/apk/release/apk.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

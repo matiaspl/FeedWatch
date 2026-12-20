@@ -1,0 +1,3 @@
+# Preserve upstream formatting and patch context.
+third_party/** -whitespace
+*.patch -whitespace

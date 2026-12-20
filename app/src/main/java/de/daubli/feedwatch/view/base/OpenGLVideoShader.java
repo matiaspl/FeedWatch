@@ -1,3 +1,4 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.view.base;
 
 public class OpenGLVideoShader {
@@ -61,13 +62,29 @@ public class OpenGLVideoShader {
                     "  }" +
                     "}";
 
+    static final String ALPHA_CHECKERBOARD =
+            "vec3 alphaCheckerboard() {" +
+                    "  vec2 tile = floor(gl_FragCoord.xy / 16.0);" +
+                    "  return vec3(mix(0.25, 0.40, mod(tile.x + tile.y, 2.0)));" +
+                    "}";
+
     public static final String FRAGMENT_BGRA =
-            "precision mediump float;" +
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n" +
+                    "#else\nprecision mediump float;\n#endif\n" +
+                    ALPHA_CHECKERBOARD +
+                    "uniform bool compositeAlpha, premultiplied;" +
                     "uniform sampler2D uTex;" +
                     "varying vec2 vTexCoord;" +
                     "void main() {" +
                     "    vec4 c = texture2D(uTex, vTexCoord);" +
-                    "    gl_FragColor = vec4(c.b, c.g, c.r, c.a);" +
+                    "    vec3 fill = c.bgr;" +
+                    "    if (compositeAlpha) {" +
+                    "        if (!premultiplied) fill *= c.a;" +
+                    "        gl_FragColor = vec4(fill + alphaCheckerboard() * (1.0 - c.a), 1.0);" +
+                    "    } else {" +
+                    "        if (premultiplied) fill = c.a > 0.0 ? fill / c.a : vec3(0.0);" +
+                    "        gl_FragColor = vec4(fill, c.a);" +
+                    "    }" +
                     "}";
 
     // A texel of the UYVY texture holds two pixels, so its linear filter cannot blend neighbouring pixels: the

@@ -1,7 +1,8 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.ndi;
 
 /**
- * Plays the audio of an NDI source on the device's audio output. It has a receiver of its own for the audio, which
+ * Plays the audio of an NDI source on the device's audio output. The shared receiver
  * fills a jitter buffer: audio held back by Wi-Fi for a moment only changes how full the buffer is. The buffer grows
  * each time it runs empty anyway, further for a source without video. Playback is resampled slightly to follow the
  * measured clock difference between sender and device and to hold the buffer level.
@@ -11,11 +12,11 @@ public class NdiAudioPlayer implements AutoCloseable {
     private final long instancePointer;
 
     public NdiAudioPlayer(NdiSource source) {
-        instancePointer = create(source.getSourceName(), source.getUrlAddress());
+        instancePointer = create(source.getSourceName());
     }
 
     /**
-     * Connects to the source and starts playback once the jitter buffer is filled.
+     * Starts playback once the jitter buffer is filled.
      *
      * @return false if no output stream could be opened
      */
@@ -75,11 +76,19 @@ public class NdiAudioPlayer implements AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        if (closed) return;
+        closed = true;
         destroy(instancePointer);
     }
 
-    private static native long create(String sourceName, String urlAddress);
+    synchronized void write(java.nio.ByteBuffer planes, int count, int rate) {
+        if (!closed) push(instancePointer, planes, count, rate);
+    }
+
+    private boolean closed;
+    private static native void push(long player, java.nio.ByteBuffer planes, int count, int rate);
+    private static native long create(String sourceName);
 
     private static native void destroy(long pPlayer);
 

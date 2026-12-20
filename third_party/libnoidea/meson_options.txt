@@ -1,0 +1,11 @@
+# Dependency options
+
+option('microdns',
+    type : 'feature',
+    value : 'auto',
+    description : 'mDNS discovery support using libmicrodns')
+
+option('extra_checks',
+    type : 'boolean',
+    value : false,
+    description : 'Turn some warnings into compilation error')

@@ -1,0 +1,355 @@
+From 84f409e62363e96fc01b927353f75f245c8d5124 Mon Sep 17 00:00:00 2001
+From: Mateusz Starzak <mstarzak@gmail.com>
+Date: Thu, 17 Dec 2026 12:43:09 +0100
+Subject: [PATCH 1/2] avcodec/speedhqdec: decode row packets
+
+NDI's newer SpeedHQ packets replace the slice layout with one length-prefixed
+packet per macroblock row. The quality byte carries the new layout in its top
+bit and is biased by 100; the three bytes that hold the second field offset in
+a field packet instead carry the frame size and a subsampling descriptor.
+
+Within a row, macroblocks are preceded by a run of skipped macroblocks, and a
+coded macroblock may mark individual blocks as carrying nothing but a DC
+difference. Blocks are otherwise coded exactly as in a field packet, so
+decode_dct_block() only gains a mode telling it how much of the block is
+present.
+
+Rows are handed out to four slice jobs, as fields are.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ libavcodec/speedhqdec.c | 255 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 238 insertions(+), 17 deletions(-)
+
+diff --git a/libavcodec/speedhqdec.c b/libavcodec/speedhqdec.c
+index 76c9e7c..4010cfb 100644
+--- a/libavcodec/speedhqdec.c
++++ b/libavcodec/speedhqdec.c
+@@ -50,6 +50,9 @@
+  */
+ #define ALPHA_VLC_BITS 5
+ 
++/* Quality byte, 16-bit width and height, and three bytes of subsampling flags. */
++#define SHQ_ROW_HEADER_SIZE 8
++
+ typedef struct SHQContext {
+     BlockDSPContext bdsp;
+     IDCTDSPContext idsp;
+@@ -62,6 +65,17 @@ typedef struct SHQContext {
+     uint32_t second_field_offset;
+ } SHQContext;
+ 
++/*
++ * Field packets code every block in full. Row packets may instead signal that
++ * a block carries nothing but a DC difference, or that a whole macroblock is
++ * skipped and keeps the running DC prediction.
++ */
++enum SHQBlockMode {
++    SHQ_BLOCK_FULL,
++    SHQ_BLOCK_DC_ONLY,
++    SHQ_BLOCK_SKIPPED,
++};
++
+ /* NOTE: The first element is always 16, unscaled. */
+ static const uint8_t unscaled_quant_matrix[64] = {
+     16, 16, 19, 22, 26, 27, 29, 34,
+@@ -138,21 +152,26 @@ static inline int decode_alpha_block(const SHQContext *s, GetBitContext *gb, uin
+     return 0;
+ }
+ 
+-static inline int decode_dct_block(const SHQContext *s, GetBitContext *gb, int last_dc[4], int component, uint8_t *dest, int linesize)
++static inline int decode_dct_block_mode(const SHQContext *s, GetBitContext *gb,
++                                        int last_dc[4], int component,
++                                        uint8_t *dest, int linesize,
++                                        enum SHQBlockMode mode)
+ {
+     const int *quant_matrix = s->quant_matrix;
+     const uint8_t *scantable = s->permutated_intra_scantable;
+     LOCAL_ALIGNED_32(int16_t, block, [64]);
+-    int dc_offset;
++    int dc_offset = 0;
+ 
+     s->bdsp.clear_block(block);
+ 
+-    dc_offset = decode_dc_le(gb, component);
++    /* A DC-only block codes a flag telling whether the DC changed at all. */
++    if (mode == SHQ_BLOCK_FULL || (mode == SHQ_BLOCK_DC_ONLY && get_bits1(gb)))
++        dc_offset = decode_dc_le(gb, component);
+     last_dc[component] -= dc_offset;  /* Note: Opposite of most codecs. */
+     block[scantable[0]] = last_dc[component];  /* quant_matrix[0] is always 16. */
+ 
+     /* Read AC coefficients. */
+-    {
++    if (mode == SHQ_BLOCK_FULL) {
+         int i = 0;
+         OPEN_READER(re, gb);
+         for ( ;; ) {
+@@ -195,6 +214,14 @@ static inline int decode_dct_block(const SHQContext *s, GetBitContext *gb, int l
+     return 0;
+ }
+ 
++static inline int decode_dct_block(const SHQContext *s, GetBitContext *gb,
++                                   int last_dc[4], int component,
++                                   uint8_t *dest, int linesize)
++{
++    return decode_dct_block_mode(s, gb, last_dc, component, dest, linesize,
++                                 SHQ_BLOCK_FULL);
++}
++
+ static int decode_speedhq_border(const SHQContext *s, GetBitContext *gb, AVFrame *frame, int field_number, int line_stride)
+ {
+     int linesize_y  = frame->linesize[0] * line_stride;
+@@ -417,6 +444,157 @@ static int decode_slice_interlaced(AVCodecContext *avctx, void *arg, int jobnr,
+         return decode_speedhq_field(avctx->priv_data, s->avpkt->data, s->avpkt->size, arg, 1, s->second_field_offset, s->avpkt->size, 2, slice_number);
+ }
+ 
++/*
++ * Skipped macroblocks are coded as an Elias gamma code with a little-endian
++ * suffix: n zero bits, a one bit and then n more bits give 2^n - 1 plus the
++ * suffix. n == 5 is an escape meaning 31 plus whatever follows.
++ */
++static int read_skip_run(GetBitContext *gb, int max_macroblocks)
++{
++    int macroblocks = 0;
++
++    for ( ;; ) {
++        int zeros = 0;
++
++        while (zeros < 5) {
++            if (get_bits_left(gb) < 1)
++                return AVERROR_INVALIDDATA;
++            if (get_bits1(gb))
++                break;
++            zeros++;
++        }
++        if (zeros == 5) {
++            macroblocks += 31;
++        } else {
++            if (get_bits_left(gb) < zeros)
++                return AVERROR_INVALIDDATA;
++            macroblocks += (1 << zeros) - 1 + get_bitsz(gb, zeros);
++        }
++        if (macroblocks > max_macroblocks)
++            return AVERROR_INVALIDDATA;
++        if (zeros < 5)
++            return macroblocks;
++    }
++}
++
++static int decode_speedhq_macroblock(const SHQContext *s, GetBitContext *gb,
++                                     AVFrame *frame, int last_dc[4],
++                                     int x, int y, int skipped)
++{
++    /* Four luma blocks, the chroma blocks in pairs, then four alpha blocks. */
++    static const uint8_t block_plane[12] = { 0, 0, 0, 0, 1, 2, 1, 2, 3, 3, 3, 3 };
++    int chroma_420 = s->subsampling == SHQ_SUBSAMPLING_420;
++    int nb_blocks = (chroma_420 ? 6 : 8) +
++                    4 * (s->alpha_type == SHQ_DCT_ALPHA);
++    int classic = 0, skip_alpha = 0, ret;
++
++    if (!skipped) {
++        if (get_bits_left(gb) < 1)
++            return AVERROR_INVALIDDATA;
++        /* Classic macroblocks code every block in full, as a field packet does. */
++        classic = get_bits1(gb);
++    }
++
++    for (int i = 0; i < nb_blocks; i++) {
++        int plane = block_plane[i];
++        int chroma = plane == 1 || plane == 2;
++        int half_height = chroma && chroma_420;
++        int linesize = frame->linesize[plane];
++        int block_x = chroma ? x / 2 : x + (i & 1) * 8;
++        int block_y = half_height ? y / 2 : y + (i & 2) * 4;
++        enum SHQBlockMode mode = SHQ_BLOCK_FULL;
++        uint8_t *dest;
++
++        /* The four alpha blocks have a skip flag of their own. */
++        if (i == 8 && !skipped) {
++            if (get_bits_left(gb) < 1)
++                return AVERROR_INVALIDDATA;
++            skip_alpha = get_bits1(gb);
++        }
++
++        if (skipped || skip_alpha) {
++            mode = SHQ_BLOCK_SKIPPED;
++        } else if (!classic) {
++            if (get_bits_left(gb) < 1)
++                return AVERROR_INVALIDDATA;
++            if (get_bits1(gb))
++                mode = SHQ_BLOCK_DC_ONLY;
++        }
++
++        dest = frame->data[plane] + block_y * linesize + block_x;
++        ret = decode_dct_block_mode(s, gb, last_dc, plane, dest, linesize, mode);
++        if (ret < 0)
++            return ret;
++        if (get_bits_left(gb) < 0)
++            return AVERROR_INVALIDDATA;
++    }
++
++    return 0;
++}
++
++static int decode_speedhq_row(const SHQContext *s, AVFrame *frame, int y,
++                              const uint8_t *buf, int buf_size)
++{
++    int last_dc[4] = { 1024, 1024, 1024, 1024 };
++    int nb_macroblocks = frame->width / 16;
++    GetBitContext gb;
++    int x = 0, ret;
++
++    if ((ret = init_get_bits8(&gb, buf, buf_size)) < 0)
++        return ret;
++
++    while (nb_macroblocks > 0) {
++        int skipped = read_skip_run(&gb, nb_macroblocks);
++
++        if (skipped < 0)
++            return skipped;
++
++        /* One coded macroblock follows the run, unless the row ends first. */
++        for (int i = 0; i <= skipped && nb_macroblocks > 0; i++) {
++            ret = decode_speedhq_macroblock(s, &gb, frame, last_dc, x, y,
++                                            i < skipped);
++            if (ret < 0)
++                return ret;
++            x += 16;
++            nb_macroblocks--;
++        }
++    }
++
++    /* Each row is padded to a whole number of bytes. */
++    return get_bits_left(&gb) < 8 ? 0 : AVERROR_INVALIDDATA;
++}
++
++static int decode_slice_rows(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
++{
++    const SHQContext *s = avctx->priv_data;
++    const uint8_t *row = s->avpkt->data + SHQ_ROW_HEADER_SIZE;
++    const uint8_t *end = s->avpkt->data + s->avpkt->size;
++    AVFrame *frame = arg;
++
++    /*
++     * Rows follow each other with a three-byte length prefix each, so every
++     * job has to walk the whole list to find the rows it owns.
++     */
++    for (int y = 0; y < frame->height; y += 16) {
++        unsigned length;
++        int ret;
++
++        if (end - row < 3)
++            return AVERROR_INVALIDDATA;
++        length = AV_RL24(row);
++        if (length < 3 || length > end - row)
++            return AVERROR_INVALIDDATA;
++        if ((y / 16) % 4 == jobnr) {
++            ret = decode_speedhq_row(s, frame, y, row + 3, length - 3);
++            if (ret < 0)
++                return ret;
++        }
++        row += length;
++    }
++
++    return row == end ? 0 : AVERROR_INVALIDDATA;
++}
++
+ static void compute_quant_matrix(int *output, int qscale)
+ {
+     int i;
+@@ -429,29 +607,64 @@ static int speedhq_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     SHQContext * const s = avctx->priv_data;
+     const uint8_t *buf   = avpkt->data;
+     int buf_size         = avpkt->size;
+-    uint8_t quality;
+-    int ret;
++    int row_packets, quality, ret;
+ 
+     if (buf_size < 4 || avctx->width < 8 || avctx->width % 8 != 0)
+         return AVERROR_INVALIDDATA;
+-    if (buf_size < avctx->width*avctx->height / 64 / 4)
+-        return AVERROR_INVALIDDATA;
+ 
+-    quality = buf[0];
+-    if (quality >= 100) {
+-        return AVERROR_INVALIDDATA;
++    row_packets = buf[0] >> 7;
++    if (row_packets) {
++        unsigned row_flags;
++
++        /*
++         * Row packets replace the second field offset with the frame size and
++         * a subsampling descriptor, and bias the quality by 100 so that the
++         * top bit of the first byte is free to flag the new layout.
++         */
++        switch (s->subsampling) {
++        case SHQ_SUBSAMPLING_420:
++            if (s->alpha_type != SHQ_NO_ALPHA)
++                return AVERROR_INVALIDDATA;
++            row_flags = 0x00;
++            break;
++        case SHQ_SUBSAMPLING_422:
++            if (s->alpha_type == SHQ_NO_ALPHA)
++                row_flags = 0x20;
++            else if (s->alpha_type == SHQ_DCT_ALPHA)
++                row_flags = 0x70;
++            else
++                return AVERROR_INVALIDDATA;
++            break;
++        default:
++            return AVERROR_INVALIDDATA;
++        }
++
++        if (buf_size < SHQ_ROW_HEADER_SIZE || avctx->width % 16 ||
++            AV_RL16(buf + 1) != avctx->width ||
++            AV_RL16(buf + 3) != avctx->height ||
++            (AV_RL24(buf + 5) != row_flags && !(row_flags == 0x70 && AV_RL24(buf + 5) == 0x71)))
++            return AVERROR_INVALIDDATA;
++        quality = buf[0] - 100;
++    } else {
++        if (buf_size < avctx->width*avctx->height / 64 / 4)
++            return AVERROR_INVALIDDATA;
++
++        quality = buf[0];
++        s->second_field_offset = AV_RL24(buf + 1);
++        /* Some single-field NDI packets point one byte past the payload. */
++        if (s->second_field_offset == buf_size)
++            s->second_field_offset = 4;
++        if (s->second_field_offset >= buf_size - 3)
++            return AVERROR_INVALIDDATA;
+     }
++    if (quality < 0 || quality >= 100)
++        return AVERROR_INVALIDDATA;
+ 
+     if (avctx->skip_frame >= AVDISCARD_ALL)
+         return avpkt->size;
+ 
+     compute_quant_matrix(s->quant_matrix, 100 - quality);
+ 
+-    s->second_field_offset = AV_RL24(buf + 1);
+-    if (s->second_field_offset >= buf_size - 3) {
+-        return AVERROR_INVALIDDATA;
+-    }
+-
+     avctx->coded_width = FFALIGN(avctx->width, 16);
+     avctx->coded_height = FFALIGN(avctx->height, 16);
+ 
+@@ -461,7 +674,15 @@ static int speedhq_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+ 
+     s->avpkt = avpkt;
+ 
+-    if (s->second_field_offset == 4 || s->second_field_offset == (buf_size-4)) {
++    if (row_packets) {
++        int results[4];
++
++        if ((ret = avctx->execute2(avctx, decode_slice_rows, frame, results, 4)) < 0)
++            return ret;
++        for (int i = 0; i < FF_ARRAY_ELEMS(results); i++)
++            if (results[i] < 0)
++                return results[i];
++    } else if (s->second_field_offset == 4 || s->second_field_offset == (buf_size-4)) {
+         /*
+          * Overlapping first and second fields is used to signal
+          * encoding only a single field. In this case, "height"
+-- 
+2.54.0 (Apple Git-157)

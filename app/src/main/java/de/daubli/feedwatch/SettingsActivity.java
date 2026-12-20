@@ -1,11 +1,9 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch;
 
 import java.util.ArrayList;
-import java.util.Objects;
 import java.util.regex.Pattern;
 
-import android.content.ComponentName;
-import android.content.Intent;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -19,18 +17,18 @@ import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
-import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.appcompat.app.AppCompatActivity;
 import com.google.android.material.appbar.MaterialToolbar;
-import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.textfield.TextInputLayout;
-import de.daubli.feedwatch.ndi.NdiRemoteReceiver;
+import de.daubli.feedwatch.ndi.NdiSource;
 import de.daubli.feedwatch.settings.SettingsStore;
 import de.daubli.feedwatch.view.SystemInsets;
 
 public class SettingsActivity extends AppCompatActivity {
 
+    private static final String STATE_OMT_SELECTED = "omtSelected";
     private static final String STATE_ADDITIONAL_SOURCES = "additionalSources";
 
     // four numbers from 0 to 255, separated by dots
@@ -38,7 +36,7 @@ public class SettingsActivity extends AppCompatActivity {
             "^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$");
 
     // a host name or IPv4 address, optionally with a port from 1 to 65535
-    private static final Pattern DISCOVERY_SERVER = Pattern.compile(
+    private static final Pattern ENDPOINT = Pattern.compile(
             "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*"
                     + "(:(6553[0-5]|655[0-2]\\d|65[0-4]\\d{2}|6[0-4]\\d{3}|[1-5]\\d{4}|[1-9]\\d{0,3}))?$");
 
@@ -50,22 +48,10 @@ public class SettingsActivity extends AppCompatActivity {
 
     EditText additionalSourceInput;
 
+    private MaterialButtonToggleGroup additionalSourceProtocol;
+
     // edited here and stored with the other settings on save
     private ArrayList<String> additionalSources;
-
-    TextInputLayout discoveryServerInputLayout;
-
-    EditText discoveryServerInput;
-
-    View receiverAdvertisingRow;
-
-    CompoundButton receiverAdvertisingSwitch;
-
-    View receiverControlRow;
-
-    CompoundButton receiverControlSwitch;
-
-    CompoundButton lowBandwidthModeEnabledSwitch;
 
     CompoundButton viewerModeEnabledSwitch;
 
@@ -79,6 +65,7 @@ public class SettingsActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
+        ((FeedWatchApplication) getApplication()).controlApi.configure(this);
         SystemInsets.padForSystemBars(findViewById(android.R.id.content));
 
         MaterialToolbar toolbar = findViewById(R.id.toolbar);
@@ -88,25 +75,16 @@ public class SettingsActivity extends AppCompatActivity {
         additionalSourcesEmpty = findViewById(R.id.additionalSourcesEmpty);
         additionalSourceInputLayout = findViewById(R.id.additionalSourceInputLayout);
         additionalSourceInput = findViewById(R.id.additionalSourceInput);
-        discoveryServerInputLayout = findViewById(R.id.discoveryServerInputLayout);
-        discoveryServerInput = findViewById(R.id.discoveryServerInput);
-        receiverAdvertisingRow = findViewById(R.id.receiverAdvertisingRow);
-        receiverAdvertisingSwitch = findViewById(R.id.receiverAdvertising);
-        receiverControlRow = findViewById(R.id.receiverControlRow);
-        receiverControlSwitch = findViewById(R.id.receiverControl);
-        lowBandwidthModeEnabledSwitch = findViewById(R.id.lowBandwidthMode);
+        additionalSourceProtocol = findViewById(R.id.additionalSourceProtocol);
+        if (savedInstanceState != null && savedInstanceState.getBoolean(STATE_OMT_SELECTED)) {
+            additionalSourceProtocol.check(R.id.additionalSourceOmt);
+        }
         viewerModeEnabledSwitch = findViewById(R.id.viewerMode);
         defaultSourceSummary = findViewById(R.id.defaultSourceSummary);
         defaultSourceRemoveButton = findViewById(R.id.defaultSourceRemove);
 
         // the whole row toggles the switch
-        findViewById(R.id.lowBandwidthRow).setOnClickListener(v -> lowBandwidthModeEnabledSwitch.toggle());
         findViewById(R.id.viewerModeRow).setOnClickListener(v -> viewerModeEnabledSwitch.toggle());
-        receiverAdvertisingRow.setOnClickListener(v -> receiverAdvertisingSwitch.toggle());
-        receiverControlRow.setOnClickListener(v -> receiverControlSwitch.toggle());
-        // control only applies to an advertised receiver
-        receiverAdvertisingSwitch.setOnCheckedChangeListener((v, checked) -> updateReceiverRows());
-
         settingsStore = new SettingsStore();
 
         ArrayList<String> restoredSources = savedInstanceState != null
@@ -117,27 +95,8 @@ public class SettingsActivity extends AppCompatActivity {
                 : new ArrayList<>(settingsStore.getAdditionalSourceList());
         bindAdditionalSources();
 
-        // after a rotation the field keeps what was typed
-        if (savedInstanceState == null) {
-            discoveryServerInput.setText(settingsStore.getDiscoveryServers());
-        }
-        discoveryServerInput.addTextChangedListener(new TextWatcher() {
-
-            @Override
-            public void beforeTextChanged(CharSequence text, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence text, int start, int before, int count) {
-                discoveryServerInputLayout.setError(null);
-            }
-
-            @Override
-            public void afterTextChanged(Editable text) {
-                updateReceiverRows();
-            }
-        });
-
+        additionalSourceProtocol.addOnButtonCheckedListener((group, checkedId, checked) ->
+                additionalSourceInputLayout.setError(null));
         findViewById(R.id.additionalSourceAdd).setOnClickListener(v -> addAdditionalSource());
         additionalSourceInput.setOnEditorActionListener((v, actionId, event) -> {
             // Done on the soft keyboard, or Enter on a hardware keyboard
@@ -151,10 +110,6 @@ public class SettingsActivity extends AppCompatActivity {
         });
         additionalSourceInput.addTextChangedListener(new TextWatcher() {
 
-            private boolean typedAtEnd;
-
-            private boolean formatting;
-
             @Override
             public void beforeTextChanged(CharSequence text, int start, int count, int after) {
             }
@@ -163,19 +118,10 @@ public class SettingsActivity extends AppCompatActivity {
             public void onTextChanged(CharSequence text, int start, int before, int count) {
                 // the error is about the old input
                 additionalSourceInputLayout.setError(null);
-                typedAtEnd = count > before && start + count == text.length();
             }
 
             @Override
-            public void afterTextChanged(Editable text) {
-                // only while typing forward, deleting or editing in the middle stays as it is
-                if (formatting || !typedAtEnd) {
-                    return;
-                }
-                formatting = true;
-                insertAddressDot(text);
-                formatting = false;
-            }
+            public void afterTextChanged(Editable text) {}
         });
 
         // removed right away, the source may not be in the list to remove it there
@@ -190,135 +136,32 @@ public class SettingsActivity extends AppCompatActivity {
             if (additionalSourceInput.length() > 0 && !addAdditionalSource()) {
                 return;
             }
-            String discoveryServers = normalizeDiscoveryServers(discoveryServerInput.getText().toString());
-            if (discoveryServers == null) {
-                discoveryServerInputLayout.setError(getString(R.string.settings_discovery_server_invalid));
-                discoveryServerInput.requestFocus();
-                return;
-            }
-            boolean discoveryChanged = !Objects.equals(emptyToNull(discoveryServers),
-                    settingsStore.getDiscoveryServers());
-
             this.settingsStore.setAdditionalSourceList(additionalSources);
-            this.settingsStore.setDiscoveryServers(discoveryServers);
-            this.settingsStore.setLowBandwidthModeEnabled(lowBandwidthModeEnabledSwitch.isChecked());
             this.settingsStore.setViewerModeEnabled(viewerModeEnabledSwitch.isChecked());
-            boolean advertisingAllowed = receiverAdvertisingSwitch.isChecked();
-            boolean controlAllowed = receiverControlSwitch.isChecked();
-            this.settingsStore.setReceiverAdvertisingAllowed(advertisingAllowed);
-            this.settingsStore.setReceiverControlAllowed(controlAllowed);
-            // takes effect right away, without the restart a changed server needs
-            NdiRemoteReceiver remoteReceiver = NdiRemoteReceiver.getInstance();
-            if (remoteReceiver != null) {
-                remoteReceiver.setPermissions(advertisingAllowed, controlAllowed);
-            }
-
-            if (discoveryChanged) {
-                askForRestart();
-            } else {
-                this.finish();
-            }
+            finish();
         });
-    }
-
-    /**
-     * The library reads the discovery server once per process, see {@link de.daubli.feedwatch.ndi.NdiConfig}.
-     */
-    private void askForRestart() {
-        new MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.settings_discovery_server_restart_title)
-                .setMessage(R.string.settings_discovery_server_restart_message)
-                .setPositiveButton(R.string.settings_discovery_server_restart_now, (dialog, which) -> restartApp())
-                .setNegativeButton(R.string.settings_discovery_server_restart_later, (dialog, which) -> finish())
-                .setOnCancelListener(dialog -> finish())
-                .show();
-    }
-
-    private void restartApp() {
-        // the system starts the new task in a new process once this one is gone
-        startActivity(Intent.makeRestartActivityTask(new ComponentName(this, MainActivity.class)));
-        Runtime.getRuntime().exit(0);
-    }
-
-    /**
-     * @return the servers without blanks and empty entries, "" for none, or null if one of them is no valid address
-     */
-    @Nullable
-    @VisibleForTesting
-    static String normalizeDiscoveryServers(String input) {
-        ArrayList<String> servers = new ArrayList<>();
-        for (String server : input.split(",")) {
-            String trimmed = server.trim();
-            if (trimmed.isEmpty()) {
-                continue;
-            }
-            if (!DISCOVERY_SERVER.matcher(trimmed).matches()) {
-                return null;
-            }
-            servers.add(trimmed);
-        }
-        return String.join(",", servers);
-    }
-
-    @Nullable
-    private static String emptyToNull(String value) {
-        return value.isEmpty() ? null : value;
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        this.lowBandwidthModeEnabledSwitch.setChecked(settingsStore.isLowBandwidthModeEnabled());
         this.viewerModeEnabledSwitch.setChecked(settingsStore.isViewerModeEnabled());
-        this.receiverAdvertisingSwitch.setChecked(settingsStore.isReceiverAdvertisingAllowed());
-        this.receiverControlSwitch.setChecked(settingsStore.isReceiverControlAllowed());
-        updateReceiverRows();
         bindDefaultSource();
-    }
-
-    /**
-     * The receiver options need a discovery server, and control needs the advertising.
-     */
-    private void updateReceiverRows() {
-        boolean hasServer = discoveryServerInput.getText().toString().trim().length() > 0;
-        setRowEnabled(receiverAdvertisingRow, receiverAdvertisingSwitch, hasServer);
-        setRowEnabled(receiverControlRow, receiverControlSwitch, hasServer && receiverAdvertisingSwitch.isChecked());
-    }
-
-    private static void setRowEnabled(View row, CompoundButton toggle, boolean enabled) {
-        row.setEnabled(enabled);
-        // a disabled row is skipped by the D-pad on a TV
-        row.setFocusable(enabled);
-        toggle.setEnabled(enabled);
-        row.setAlpha(enabled ? 1f : 0.4f);
     }
 
     @Override
     protected void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_OMT_SELECTED, additionalSourceProtocol.getCheckedButtonId() == R.id.additionalSourceOmt);
         outState.putStringArrayList(STATE_ADDITIONAL_SOURCES, additionalSources);
     }
 
-    /**
-     * Adds the dot after a full block of three digits, so only the numbers need to be typed. A dot typed right
-     * after it and a fourth digit in the last block are dropped.
-     */
     @VisibleForTesting
-    static void insertAddressDot(Editable text) {
-        String address = text.toString();
-        if (address.endsWith("..")) {
-            text.delete(address.length() - 1, address.length());
-            return;
-        }
-
-        String[] blocks = address.split("\\.", -1);
-        int lastBlockLength = blocks[blocks.length - 1].length();
-        if (lastBlockLength > 3) {
-            // the last block has no dot after it, a fourth digit is not part of an address
-            text.delete(address.length() - 1, address.length());
-        } else if (blocks.length < 4 && lastBlockLength == 3) {
-            text.append('.');
-        }
+    static boolean validEndpoint(String address, boolean omt) {
+        if (omt && !address.contains(":")) return false;
+        String host = address.split(":", 2)[0];
+        return ENDPOINT.matcher(address).matches()
+                && (!host.matches("[0-9.]+") || IPV4_ADDRESS.matcher(host).matches());
     }
 
     /**
@@ -329,16 +172,20 @@ public class SettingsActivity extends AppCompatActivity {
     private boolean addAdditionalSource() {
         String address = additionalSourceInput.getText().toString().trim();
 
-        if (!IPV4_ADDRESS.matcher(address).matches()) {
-            additionalSourceInputLayout.setError(getString(R.string.settings_additional_source_invalid));
+        boolean omt = additionalSourceProtocol.getCheckedButtonId() == R.id.additionalSourceOmt;
+        if (!validEndpoint(address, omt)) {
+            additionalSourceInputLayout.setError(getString(omt
+                    ? R.string.settings_additional_source_invalid_omt
+                    : R.string.settings_additional_source_invalid));
             return false;
         }
-        if (additionalSources.contains(address)) {
+        String entry = omt ? NdiSource.MANUAL_OMT_PREFIX + address : address;
+        if (additionalSources.contains(entry)) {
             additionalSourceInputLayout.setError(getString(R.string.settings_additional_source_duplicate));
             return false;
         }
 
-        additionalSources.add(address);
+        additionalSources.add(entry);
         additionalSourceInput.setText(null);
         additionalSourceInputLayout.setError(null);
         bindAdditionalSources();
@@ -349,11 +196,15 @@ public class SettingsActivity extends AppCompatActivity {
         additionalSourcesList.removeAllViews();
         LayoutInflater inflater = getLayoutInflater();
 
-        for (String address : additionalSources) {
+        for (String entry : additionalSources) {
+            boolean omt = entry.startsWith(NdiSource.MANUAL_OMT_PREFIX);
+            String address = omt ? entry.substring(NdiSource.MANUAL_OMT_PREFIX.length()) : entry;
             View row = inflater.inflate(R.layout.item_additional_source, additionalSourcesList, false);
             ((TextView) row.findViewById(R.id.additionalSourceAddress)).setText(address);
+            ((TextView) row.findViewById(R.id.additionalSourceBadge)).setText(
+                    omt ? R.string.badge_omt : R.string.badge_ndi);
             row.findViewById(R.id.additionalSourceRemove).setOnClickListener(v -> {
-                additionalSources.remove(address);
+                additionalSources.remove(entry);
                 bindAdditionalSources();
             });
             additionalSourcesList.addView(row);

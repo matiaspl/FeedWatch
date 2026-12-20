@@ -1,3 +1,4 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch;
 
 import java.util.*;
@@ -10,8 +11,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import com.google.android.material.snackbar.Snackbar;
 
 import android.animation.ValueAnimator;
-import android.app.Activity;
-import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -51,7 +50,6 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 import de.daubli.feedwatch.ndi.Ndi;
 import de.daubli.feedwatch.ndi.NdiDiscoveryManager;
 import de.daubli.feedwatch.ndi.NdiFinder;
-import de.daubli.feedwatch.ndi.NdiRemoteReceiver;
 import de.daubli.feedwatch.ndi.NdiSource;
 import de.daubli.feedwatch.settings.SettingsStore;
 import de.daubli.feedwatch.sources.SourceListAdapter;
@@ -97,6 +95,7 @@ public class MainActivity extends AppCompatActivity {
     private final AtomicBoolean scanInProgress = new AtomicBoolean(false);
 
     private static volatile VideoSource selectedSource;
+    private static volatile NdiSource[] discoveredNdiSources = {};
 
     // the default source opens once per app start; set when it did, or when the user opened or cancelled a source first
     private static boolean autoStartConsumed;
@@ -133,14 +132,9 @@ public class MainActivity extends AppCompatActivity {
         Ndi.initialize(getApplicationContext());
 
         settingsStore = new SettingsStore();
-        String discoveryServers = settingsStore.getDiscoveryServers();
-        if (discoveryServers != null) {
-            // controllers find the app there as a receiver and can tell it which source to show
-            NdiRemoteReceiver.start(getApplication(), discoveryServers, new RemoteSourceHandler(this));
-        }
         ndiDiscoveryManager = new NdiDiscoveryManager(getApplicationContext());
 
-        finder = new NdiFinder(false, null, settingsStore.getAdditionalSources());
+        finder = new NdiFinder(this, settingsStore.getAdditionalSources());
         uvcSourceFinder = new UVCSourceFinder(this);
 
         adapter = new SourceListAdapter(this, currentSources);
@@ -297,7 +291,8 @@ public class MainActivity extends AppCompatActivity {
         finder.setExtraIps(settingsStore.getAdditionalSources());
         finder.waitForSources(SCAN_TIMEOUT_MS);
 
-        VideoSource[] ndiSources = finder.getCurrentSources();
+        NdiSource[] ndiSources = finder.getCurrentSources();
+        discoveredNdiSources = ndiSources;
         UVCSource[] uvcSources = uvcSourceFinder.getUvcSources();
 
         Map<String, VideoSource> nextByKey = new LinkedHashMap<>();
@@ -331,6 +326,10 @@ public class MainActivity extends AppCompatActivity {
             VideoSource a = oldList.get(i);
             VideoSource b = newList.get(i);
             if (!Objects.equals(a.getClass(), b.getClass())) {
+                return true;
+            }
+            if (a instanceof NdiSource && b instanceof NdiSource
+                    && !a.getStableKey().equals(b.getStableKey())) {
                 return true;
             }
             if (!Objects.equals(a.getSourceName(), b.getSourceName())) {
@@ -580,6 +579,17 @@ public class MainActivity extends AppCompatActivity {
         return true;
     }
 
+    static NdiSource[] networkSources() {
+        return discoveredNdiSources.clone();
+    }
+
+    void playRemote(NdiSource source) {
+        cancelPendingAutoStart();
+        autoStartConsumed = true;
+        selectVideoSource(source);
+        beginStreaming();
+    }
+
     private void openSource(VideoSource chosen) {
         cancelPendingAutoStart();
         autoStartConsumed = true;
@@ -587,7 +597,7 @@ public class MainActivity extends AppCompatActivity {
         if (chosen instanceof NdiSource) {
             try {
                 // Re-resolve from queried sources to ensure it is still valid in the finder
-                VideoSource resolved = finder.getFromQueriedSources(chosen.getSourceName());
+                VideoSource resolved = finder.getFromQueriedSources(chosen.getStableKey());
                 selectVideoSource(resolved);
                 beginStreaming();
             } catch (IllegalArgumentException ex) {
@@ -631,18 +641,11 @@ public class MainActivity extends AppCompatActivity {
         startActivity(streamingIntent);
     }
 
-    /**
-     * Opens a stream for the source a controller connected the advertised NDI receiver to.
-     */
-    static void openRemoteSource(Context context, NdiSource source) {
-        // as if the user had opened it: the default source does not open on its own afterwards
-        autoStartConsumed = true;
-        selectVideoSource(source);
-        Intent streamingIntent = new Intent(context, StreamVideoActivity.class);
-        if (!(context instanceof Activity)) {
-            streamingIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    public static NdiSource findDiscoveredNdiSource(String name) {
+        for (NdiSource source : discoveredNdiSources) {
+            if (!source.isOmt() && name.equals(source.getSourceName())) return source;
         }
-        context.startActivity(streamingIntent);
+        return null;
     }
 
     public static VideoSource getSource() {

@@ -1,0 +1,189 @@
+--- a/src/recv.c
++++ b/src/recv.c
+@@ -168,8 +168,14 @@
+ #else
+         int n = recv(ictx->socket_fd, buf + rb, len - rb, flags);
+ #endif
+-        if (n < 0)
++        if (n < 0) {
++            if (errno == EINTR) continue;
+             return -1;
++        }
++        if (n == 0) {
++            errno = ECONNRESET;
++            return -1;
++        }
+ 
+         if (ictx->is_nonblocking) {
+             memcpy(ictx->buffer + ictx->received_size, buf + rb, n);
+@@ -195,8 +201,14 @@
+ #else
+         int n = send(ictx->socket_fd, buf + sb, len - sb, flags);
+ #endif
+-        if (n < 0)
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (n == 0) {
++            errno = ECONNRESET;
+             return -1;
++        }
+         sb += n;
+         ictx->sent_size += n;
+     }
+@@ -222,20 +234,6 @@
+ #endif
+ }
+ 
+-static inline int socket_bytes_available(internal_recv_ctx_t *ictx) {
+-#ifdef _WIN32
+-    u_long available = 0;
+-    if (ioctlsocket(ictx->socket_fd, FIONREAD, &available) < 0)
+-        return -1;
+-    return (int)available;
+-#else
+-    int available = 0;
+-    if (ioctl(ictx->socket_fd, FIONREAD, &available) < 0)
+-        return -1;
+-    return available;
+-#endif
+-}
+-
+ static inline void unscramble(int type, uint8_t *buf, int len, uint32_t seed) {
+     if (!type)
+         unscramble_type1(buf, len, seed);
+@@ -244,7 +242,8 @@
+ }
+ 
+ static int send_metadata(internal_recv_ctx_t *ictx, noidea_packet_metadata_t *meta) {
+-    int len = meta->size + 20;
++    const size_t payload_len = meta->size + 1;
++    const size_t len = payload_len + 20;
+     uint8_t *buffer = malloc(len);
+ 
+     if (!buffer) {
+@@ -255,15 +254,16 @@
+     SetWLE(buffer, 0, 0x8001);            /* Version/Scrambling type */
+     SetWLE(buffer, 2, NDI_DATA_METADATA); /* Message Type */
+     SetDWLE(buffer, 4, 8);                /* Header Length */
+-    SetDWLE(buffer, 8, meta->size);       /* Payload Length */
++    SetDWLE(buffer, 8, payload_len);      /* Payload Length */
+     SetQWLE(buffer, 12, 0);               /* Zeros */
+ 
+     memcpy(buffer + 20, meta->data, meta->size);
+ 
+-    scramble_type1(buffer + 12, meta->size + 8, meta->size + 8);
+-    socket_send(ictx, buffer, len, 0);
++    buffer[20 + meta->size] = 0;
++    scramble_type1(buffer + 12, payload_len + 8, payload_len + 8);
++    int ret = socket_send(ictx, buffer, len, 0);
+     free(buffer);
+-    return 0;
++    return ret < 0 ? -1 : 0;
+ }
+ 
+ static int socket_wait(noidea_recv_ctx_t ctx, int timeout_ms) {
+@@ -345,6 +345,16 @@
+     return ictx;
+ }
+ 
++/* Select the proxy before the initial handshake. */
++int noidea_recv_set_low_bandwidth(noidea_recv_ctx_t ctx) {
++    internal_recv_ctx_t *receiver = ctx;
++    if (!receiver || receiver->metadata_is_sent || receiver->current_meta_index || receiver->sent_size)
++        return -1;
++    receiver->meta[2].size = snprintf(receiver->meta[2].data, META_MAX_LEN,
++        "<ndi_video quality=\"low\" quality_timestamp=\"0\"/>");
++    return 0;
++}
++
+ int noidea_recv_send_metadata(noidea_recv_ctx_t ctx) {
+     internal_recv_ctx_t *ictx = ctx;
+     errno = 0;
+@@ -534,7 +544,15 @@
+         goto cleanup_video_capture;
+     }
+ 
+-    video->fourcc = GetDWLE(header, 0);
++    /* Preview FourCCs can be lowercase on the wire. Keep the existing
++     * packet ABI and report the canonical codec name to callers. */
++    uint32_t wire_fourcc = GetDWLE(header, 0);
++    video->fourcc = 0;
++    for (unsigned i = 0; i < 4; i++) {
++        uint8_t c = (wire_fourcc >> (8 * i)) & 0xff;
++        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
++        video->fourcc |= (uint32_t)c << (8 * i);
++    }
+     video->width = GetDWLE(header, 4);
+     video->height = GetDWLE(header, 8);
+     video->fps_num = GetDWLE(header, 12);
+@@ -727,8 +745,10 @@
+         goto cleanup_metadata_capture;
+     }
+ 
+-    meta->timecode = GetQWLE(chunk, 0);
+-    meta->size = data_len >= META_MAX_LEN ? META_MAX_LEN - 1 : data_len;
++    meta->timecode = header_len >= 8 ? GetQWLE(chunk, 0) : 0;
++    size_t xml_len = data_len;
++    while (xml_len && chunk[header_len + xml_len - 1] == 0) xml_len--;
++    meta->size = xml_len >= META_MAX_LEN ? META_MAX_LEN - 1 : xml_len;
+     memcpy(meta->data, chunk + header_len, meta->size);
+     meta->data[meta->size] = '\0';
+ 
+@@ -776,35 +796,20 @@
+     }
+     ictx->offset = 0;
+ 
+-    int available = socket_bytes_available(ictx);
+-    if (available < 0) {
+-        fprintf(stderr, "Failed to get available bytes on socket\n");
+-        ret = -1;
++    uint8_t header[PACKET_HEADER_SIZE];
++    const char close_command[] = "_close/>";
++    const size_t prefix_size = sizeof(close_command) - 1;
++    if (socket_recv(ictx, header, prefix_size, 0) < 0) {
++        ret = errno == EAGAIN ? -EAGAIN : -1;
+         goto cleanup_capture;
+     }
+-
+-    uint8_t header[PACKET_HEADER_SIZE];
+-
+-    if (available < PACKET_HEADER_SIZE) {
+-        if (socket_recv(ictx, header, available, MSG_PEEK) < 0) {
+-            if (errno == EAGAIN)
+-                return -EAGAIN;
+-            ret = -1;
+-            goto cleanup_capture;
+-        }
+-        if (strcmp((const char *)header, "_close/>") == 0) {
+-            fprintf(stderr, "Received close command\n");
+-            socket_close(ictx);
+-        }
++    if (memcmp(header, close_command, prefix_size) == 0) {
++        socket_close(ictx);
+         ret = -1;
+         goto cleanup_capture;
+     }
+-
+-    if (socket_recv(ictx, header, PACKET_HEADER_SIZE, 0) < 0) {
+-        if (errno == EAGAIN)
+-            return -EAGAIN;
+-        ret = -1;
+-        fprintf(stderr, "Failed to receive packet header\n");
++    if (socket_recv(ictx, header + prefix_size, sizeof(header) - prefix_size, 0) < 0) {
++        ret = errno == EAGAIN ? -EAGAIN : -1;
+         goto cleanup_capture;
+     }
+ 
+--- a/include/noidea/recv.h
++++ b/include/noidea/recv.h
+@@ -52,6 +52,8 @@
+ NOIDEA_API int noidea_recv_which_events(noidea_recv_ctx_t ctx);
+ NOIDEA_API int noidea_recv_capture(noidea_recv_ctx_t ctx);
+ NOIDEA_API int noidea_recv_wait_capture(noidea_recv_ctx_t ctx, int timeout_ms);
++/* Select the proxy before sending the initial metadata handshake. */
++NOIDEA_API int noidea_recv_set_low_bandwidth(noidea_recv_ctx_t ctx);
+ NOIDEA_API int noidea_recv_send_metadata(noidea_recv_ctx_t ctx);
+ 
+ NOIDEA_API void noidea_recv_free_packet(noidea_packet_t *packet);

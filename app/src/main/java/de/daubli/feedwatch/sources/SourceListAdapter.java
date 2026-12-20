@@ -1,3 +1,4 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.sources;
 
 import java.util.List;
@@ -49,7 +50,7 @@ public class SourceListAdapter extends ArrayAdapter<VideoSource> {
         defaultBadge.setVisibility(isDefault ? View.VISIBLE : View.GONE);
 
         if (source instanceof NdiSource) {
-            badge.setText(R.string.badge_ndi);
+            badge.setText(((NdiSource) source).isOmt() ? R.string.badge_omt : R.string.badge_ndi);
             badge.setBackgroundResource(R.drawable.bg_badge_ndi);
             bindNdiName((NdiSource) source, title, subtitle);
         } else {

@@ -1,57 +1,23 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch;
 
-import static org.junit.Assert.assertEquals;
-
+import static org.junit.Assert.*;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
 
-import android.text.SpannableStringBuilder;
-
-/**
- * Typing an IP address of an additional source: the dots are added after each block of three digits.
- */
-@RunWith(RobolectricTestRunner.class)
 public class SettingsActivityAddressInputTest {
-
-    @Test
-    public void addsADotAfterThreeDigits() {
-        assertEquals("192.", afterTyping("192"));
-        assertEquals("192.168.", afterTyping("192.168"));
-        assertEquals("192.168.100.", afterTyping("192.168.100"));
+    @Test public void acceptsHostsAndExplicitPorts() {
+        for (String value : new String[]{"192.168.1.1", "camera.local:5962", "camera-2:65535", "10.1.1.1:1"})
+            assertTrue(value, SettingsActivity.validEndpoint(value, false));
     }
 
-    @Test
-    public void leavesShorterBlocks() {
-        assertEquals("1", afterTyping("1"));
-        assertEquals("10.0", afterTyping("10.0"));
-        assertEquals("192.168.1", afterTyping("192.168.1"));
+    @Test public void rejectsInvalidAddresses() {
+        for (String value : new String[]{"", "123.4", "256.0.0.1", "host:", "host:0", "host:65536", "bad host"})
+            assertFalse(value, SettingsActivity.validEndpoint(value, false));
     }
 
-    @Test
-    public void addsNoDotAfterTheLastBlock() {
-        assertEquals("192.168.1.100", afterTyping("192.168.1.100"));
-    }
-
-    @Test
-    public void dropsAFourthDigit() {
-        assertEquals("192.168.1.100", afterTyping("192.168.1.1001"));
-        assertEquals("192.168", afterTyping("192.1681"));
-    }
-
-    @Test
-    public void dropsADotTypedAfterTheAddedOne() {
-        assertEquals("192.", afterTyping("192.."));
-    }
-
-    @Test
-    public void leavesAnEmptyInput() {
-        assertEquals("", afterTyping(""));
-    }
-
-    private static String afterTyping(String text) {
-        SpannableStringBuilder editable = new SpannableStringBuilder(text);
-        SettingsActivity.insertAddressDot(editable);
-        return editable.toString();
+    @Test public void omtRequiresAnExplicitPort() {
+        assertTrue(SettingsActivity.validEndpoint("192.168.1.20:6400", true));
+        assertFalse(SettingsActivity.validEndpoint("192.168.1.20", true));
+        assertFalse(SettingsActivity.validEndpoint("omt://192.168.1.20:6400", true));
     }
 }

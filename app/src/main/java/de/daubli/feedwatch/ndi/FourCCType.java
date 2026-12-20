@@ -1,7 +1,9 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.ndi;
 
 public enum FourCCType {
-    UYVY('U', 'Y', 'V', 'Y'), BGRA('B', 'G', 'R', 'A'), RGBA('R', 'G', 'B', 'A');
+    UYVY('U', 'Y', 'V', 'Y'), BGRA('B', 'G', 'R', 'A'), BGRA_PREMULTIPLIED('B', 'G', 'R', 'P'),
+    RGBA('R', 'G', 'B', 'A');
 
     public int id;
 
@@ -14,6 +16,8 @@ public enum FourCCType {
             return UYVY;
         } else if (id == BGRA.id) {
             return BGRA;
+        } else if (id == BGRA_PREMULTIPLIED.id) {
+            return BGRA_PREMULTIPLIED;
         } else if (id == RGBA.id) {
             return RGBA;
         } else {

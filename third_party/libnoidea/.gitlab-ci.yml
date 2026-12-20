@@ -1,0 +1,134 @@
+variables:
+    VLC_DEBIAN_IMAGE: registry.videolan.org/vlc-debian-unstable:20241112155431
+    VLC_WIN64_IMAGE: registry.videolan.org/vlc-debian-win64-posix:20241118101328
+    VLC_WIN_LLVM_UCRT_IMAGE: registry.videolan.org/vlc-debian-llvm-ucrt:20241118101328
+    MESON_CI_FLAGS: -Dwarning_level=2 -Dextra_checks=true
+
+default:
+    interruptible: true
+    tags:
+        - docker
+        - amd64
+
+stages:
+    - build
+
+linux:
+    stage: build
+    parallel:
+        matrix:
+            - MESON_LIB: ['static', 'shared']
+              HOST_ARCH: 'x86_64'
+    image:
+        name: $VLC_DEBIAN_IMAGE
+    script: |
+        set -x
+        meson setup build_linux --default-library ${MESON_LIB} ${MESON_CI_FLAGS} --prefix $(pwd)/installed_linux-${HOST_ARCH}-${MESON_LIB}
+        meson compile -C build_linux
+        meson install -C build_linux
+    artifacts:
+        name: "${CI_COMMIT_TAG}-${HOST_ARCH}-${MESON_LIB}"
+        paths:
+            - installed_linux-${HOST_ARCH}-${MESON_LIB}/**
+        expire_in: 2 weeks
+
+
+.win-common:
+    stage: build
+    before_script: |
+        set -x
+        echo "generate meson crossfile, mingw-w64 compiler assumed to be in the PATH"
+        exec 3>crossfile-${HOST_ARCH}.meson || return $?
+
+        printf '[binaries]\n' >&3
+        printf 'c = '"'"'%s'"'"'\n' "${HOST_ARCH}-w64-mingw32-gcc" >&3
+        printf 'ar = '"'"'%s'"'"'\n' "${HOST_ARCH}-w64-mingw32-ar" >&3
+        printf 'ranlib = '"'"'%s'"'"'\n' "${HOST_ARCH}-w64-mingw32-ranlib" >&3
+        printf 'strip = '"'"'%s'"'"'\n' "${HOST_ARCH}-w64-mingw32-strip" >&3
+
+        printf '\n[host_machine]\n' >&3
+        printf 'system = '"'"'windows'"'"'\n' >&3
+        printf 'endian = '"'"'little'"'"'\n' >&3
+        if [ "${HOST_ARCH}" = "i686" ]; then
+            printf 'cpu_family = '"'"'%s'"'"'\n' "x86" >&3
+        else
+            printf 'cpu_family = '"'"'%s'"'"'\n' "${HOST_ARCH}" >&3
+        fi
+        printf 'cpu = '"'"'%s'"'"'\n' "${HOST_ARCH}" >&3
+
+win64-gcc:
+    extends: .win-common
+    parallel:
+        matrix:
+            - HOST_ARCH: 'x86_64'
+              MESON_LIB: 'shared'
+    image:
+        name: $VLC_WIN64_IMAGE
+    script: |
+        meson setup build_win_gcc --cross-file crossfile-${HOST_ARCH}.meson ${MESON_CI_FLAGS} --prefix $(pwd)/installed_win_gcc-${HOST_ARCH}-${MESON_LIB}
+        meson compile -C build_win_gcc
+        meson install -C build_win_gcc
+    variables:
+        HOST_ARCH: x86_64
+    artifacts:
+        name: "${CI_COMMIT_TAG}-${HOST_ARCH}-${MESON_LIB}"
+        paths:
+            - installed_win_gcc-${HOST_ARCH}-${MESON_LIB}/**
+        expire_in: 2 weeks
+
+
+windows-llvm:
+    extends: .win-common
+    parallel:
+        matrix:
+            - HOST_ARCH: ['x86_64', 'aarch64', 'i686']
+              MESON_LIB: ['static', 'shared']
+    image:
+        name: $VLC_WIN_LLVM_UCRT_IMAGE
+    script: |
+        meson setup build_win_llvm --cross-file crossfile-${HOST_ARCH}.meson --default-library ${MESON_LIB} ${MESON_CI_FLAGS} --prefix $(pwd)/installed_win_llvm-${HOST_ARCH}-${MESON_LIB}
+        meson compile -C build_win_llvm
+        meson install -C build_win_llvm
+    artifacts:
+        name: "${CI_COMMIT_TAG}-${HOST_ARCH}-${MESON_LIB}"
+        paths:
+            - installed_win_llvm-${HOST_ARCH}-${MESON_LIB}/**
+        expire_in: 2 weeks
+
+
+.apple-common:
+    stage: build
+    before_script: |
+        set -x
+        echo "generate meson crossfile"
+        exec 3>crossfile-${HOST_ARCH}.meson || return $?
+
+        printf '[binaries]\n' >&3
+        printf 'c = '"'"'%s'"'"'\n' "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang" >&3
+        printf 'ar = '"'"'%s'"'"'\n' "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ar" >&3
+        printf 'ranlib = '"'"'%s'"'"'\n' "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ranlib" >&3
+        printf 'strip = '"'"'%s'"'"'\n' "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/strip" >&3
+
+        printf '\n[host_machine]\n' >&3
+        printf 'system = '"'"'darwin'"'"'\n' >&3
+        printf 'endian = '"'"'little'"'"'\n' >&3
+        printf 'cpu_family = '"'"'%s'"'"'\n' "${HOST_ARCH}" >&3
+        printf 'cpu = '"'"'%s'"'"'\n' "${HOST_ARCH}" >&3
+
+macos:
+    parallel:
+        matrix:
+            - HOST_ARCH: ['aarch64', 'x86_64']
+              MESON_LIB: ['static', 'shared']
+    extends: .apple-common
+    tags:
+        - macos-xcode26
+    script: |
+        meson setup build_macos --cross-file crossfile-${HOST_ARCH}.meson --default-library ${MESON_LIB} --prefix $(pwd)/installed_macos-${HOST_ARCH}-${MESON_LIB}
+        meson compile -C build_macos
+        meson install -C build_macos
+    artifacts:
+        name: "${CI_COMMIT_TAG}-${HOST_ARCH}-${MESON_LIB}"
+        paths:
+            - installed_macos-${HOST_ARCH}-${MESON_LIB}/**
+        expire_in: 2 weeks

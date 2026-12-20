@@ -1,216 +1,209 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.ndi;
 
-import java.util.Arrays;
-import java.util.Collection;
-import java.util.LinkedHashSet;
-import java.util.Objects;
-import java.util.Set;
-import java.util.TreeSet;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.util.Log;
+import java.util.ArrayDeque;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-public class NdiFinder {
+@SuppressWarnings("deprecation") // resolveService is available on API 25.
+public final class NdiFinder implements NsdManager.DiscoveryListener {
+    private final NsdManager manager;
+    private final Map<String, NdiSource> sources = new LinkedHashMap<>();
+    private final Map<String, NsdServiceInfo> active = new LinkedHashMap<>();
+    private final ArrayDeque<NsdServiceInfo> pending = new ArrayDeque<>();
+    private volatile NdiSource[] snapshot = {};
+    private final ExecutorService lookups = Executors.newFixedThreadPool(2);
+    private final Map<String, List<NdiSource>> directory = new LinkedHashMap<>();
+    private final Map<String, Long> lastAttempt = new LinkedHashMap<>();
+    private String extra;
+    private boolean resolving, closed, started;
+    private boolean omtStarted;
+    private final NsdManager.DiscoveryListener omtListener = new NsdManager.DiscoveryListener() {
+        @Override public void onServiceFound(NsdServiceInfo info) { NdiFinder.this.onServiceFound(info); }
+        @Override public void onServiceLost(NsdServiceInfo info) { NdiFinder.this.onServiceLost(info); }
+        @Override public void onStartDiscoveryFailed(String type, int error) { clearStarted(); }
+        @Override public void onStopDiscoveryFailed(String type, int error) {}
+        @Override public void onDiscoveryStarted(String type) {}
+        @Override public void onDiscoveryStopped(String type) { clearStarted(); }
+        private void clearStarted() { synchronized (NdiFinder.this) { omtStarted = false; } }
+    };
 
-    private static final Logger LOG = Logger.getLogger(NdiFinder.class.getSimpleName());
-
-    // how long a recreated finder may take to find the sources again
-    private static final long REDISCOVERY_TIMEOUT_MS = 3000;
-
-    private final boolean showLocalSources;
-
-    private final String groups;
-
-    // the additional addresses from the settings
-    private String extraIps;
-
-    // Machines that sent sources found before. mDNS can lose sources for good, e.g. when its packets get lost on
-    // the sender's Wi-Fi and the queries for them have backed off; a finder also asks these machines directly.
-    private final Set<String> knownHosts = new TreeSet<>();
-
-    // what the native finder asks directly: the additional addresses and the known machines
-    private String searchedIps;
-
-    private long instancePointer;
-
-    private NdiSource[] previouslyQueriedSources;
-
-    public NdiFinder(boolean showLocalSources, String groups, String extraIps) {
-        this.showLocalSources = showLocalSources;
-        this.groups = groups;
-        this.extraIps = extraIps;
-        this.searchedIps = extraIps;
-        initNewFinderInstance();
+    private static boolean isOmt(NsdServiceInfo info) {
+        return info.getServiceType() != null && info.getServiceType().startsWith("_omt._tcp");
     }
 
-    public void initNewFinderInstance() {
-        this.instancePointer = findCreate(showLocalSources, groups, searchedIps);
+    private static String serviceKey(NsdServiceInfo info) {
+        return (isOmt(info) ? "omt:" : "ndi:") + info.getServiceName();
     }
 
-    /**
-     * Searches the given additional IP addresses from now on. The native finder only takes them when it is created,
-     * so it is created again when they changed. Blocks until it found the known sources again, call it from the scan
-     * thread.
-     */
-    public synchronized void setExtraIps(String extraIps) {
-        // a source found behind a removed address should go, not be kept as a known machine
-        Set<String> removed = splitIps(this.extraIps);
-        removed.removeAll(splitIps(extraIps));
-        knownHosts.removeAll(removed);
 
-        this.extraIps = extraIps;
-        searchIps();
+    public NdiFinder(Context context, String extra) {
+        manager = context.getApplicationContext().getSystemService(NsdManager.class);
+        this.extra = extra;
     }
 
-    /**
-     * Creates the native finder again when the addresses it should ask directly changed.
-     */
-    private void searchIps() {
-        String ips = combineIps(extraIps, knownHosts);
-        if (Objects.equals(searchedIps, ips)) {
-            return;
+    public synchronized void setExtraIps(String addresses) {
+        if (!java.util.Objects.equals(extra, addresses)) {
+            directory.clear();
+            lastAttempt.clear();
+            extra = addresses;
         }
-        searchedIps = ips;
-        LOG.info("Addresses to search changed, searching " + ips);
-
-        // the queried sources stay, a source opened from the list is resolved from them until the next query
-        if (instancePointer != 0) {
-            findDestroy(instancePointer);
-        }
-        initNewFinderInstance();
-        awaitRediscovery();
-    }
-
-    /**
-     * @return the additional addresses followed by the hosts not among them, comma separated, or null if there are
-     *         none
-     */
-    static String combineIps(String extraIps, Collection<String> hosts) {
-        Set<String> ips = splitIps(extraIps);
-        ips.addAll(hosts);
-        return ips.isEmpty() ? null : String.join(",", ips);
-    }
-
-    private static Set<String> splitIps(String ips) {
-        Set<String> split = new LinkedHashSet<>();
-        if (ips != null) {
-            for (String ip : ips.split(",")) {
-                if (!ip.trim().isEmpty()) {
-                    split.add(ip.trim());
-                }
-            }
-        }
-        return split;
-    }
-
-    /**
-     * Waits until the recreated finder found as many sources as were known before, so the source list does not
-     * empty for a moment. Gives up after a while, a source behind a removed address is not found again.
-     */
-    private void awaitRediscovery() {
-        int knownSources = previouslyQueriedSources != null ? previouslyQueriedSources.length : 0;
-        long deadline = System.currentTimeMillis() + REDISCOVERY_TIMEOUT_MS;
-
-        long remaining;
-        while (countCurrentSources() < knownSources && (remaining = deadline - System.currentTimeMillis()) > 0) {
-            findWaitForSources(instancePointer, (int) remaining);
-        }
-    }
-
-    private int countCurrentSources() {
-        String[] packed = findGetCurrentSources(instancePointer);
-        return packed != null ? packed.length / 2 : 0;
     }
 
     public synchronized void waitForSources(int timeout) {
-        if (isInstanceUnhealthy()) {
-            initNewFinderInstance();
+        if (closed) return;
+        if (!started && manager != null) {
+            try {
+                manager.discoverServices("_ndi._tcp.", NsdManager.PROTOCOL_DNS_SD, this);
+                started = true;
+            } catch (RuntimeException e) {
+                Log.w("NDI", "Discovery unavailable", e);
+            }
         }
-        findWaitForSources(instancePointer, timeout);
+        if (!omtStarted && manager != null && VmxDecoder.supported()) {
+            try {
+                manager.discoverServices("_omt._tcp.", NsdManager.PROTOCOL_DNS_SD, omtListener);
+                omtStarted = true;
+            } catch (RuntimeException e) {
+                Log.w("OMT", "Discovery unavailable", e);
+            }
+        }
+        if (extra != null) for (String item : extra.split(",")) {
+            String host = item.trim();
+            if (host.isEmpty() || host.contains(":")) continue;
+            long now = android.os.SystemClock.elapsedRealtime();
+            Long last = lastAttempt.get(host);
+            if (last != null && now - last < 15000) continue;
+            lastAttempt.put(host, now);
+            lookups.execute(() -> refreshHost(host, now));
+        }
+        try {
+            wait(timeout);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
-    public NdiSource getFromQueriedSources(String name) throws IllegalArgumentException {
-        if (previouslyQueriedSources == null) {
-            throw new IllegalArgumentException("No previously queried sources available");
+    private void refreshHost(String host, long attempt) {
+        List<NdiSource> found;
+        try {
+            found = NdiHostDirectory.query(host);
+        } catch (java.io.IOException | org.xml.sax.SAXException |
+                 javax.xml.parsers.ParserConfigurationException | SecurityException e) {
+            Log.d("NDI", "No directory for " + host, e);
+            found = java.util.Collections.emptyList();
         }
-        return Arrays.stream(previouslyQueriedSources).filter(ndiSource -> name.equals(ndiSource.getSourceName()))
-                .findFirst().orElseThrow(() -> new IllegalArgumentException("Source not found: " + name));
+        synchronized (this) {
+            if (closed || !Long.valueOf(attempt).equals(lastAttempt.get(host))) return;
+            directory.put(host, found);
+            notifyAll();
+        }
     }
 
     public synchronized NdiSource[] getCurrentSources() {
-        if (isInstanceUnhealthy()) {
-            initNewFinderInstance();
+        Map<String, NdiSource> result = new LinkedHashMap<>();
+        for (NdiSource s : sources.values()) result.put((s.isOmt() ? NdiSource.MANUAL_OMT_PREFIX : "") + s.getUrlAddress(), s);
+        if (extra != null) for (String item : extra.split(",")) {
+            String name = item.trim();
+            if (name.isEmpty()) continue;
+            if (name.startsWith(NdiSource.MANUAL_OMT_PREFIX)) {
+                if (VmxDecoder.supported())
+                    result.putIfAbsent(name, new NdiSource(name, name.substring(NdiSource.MANUAL_OMT_PREFIX.length()), true));
+                continue;
+            }
+            List<NdiSource> found = directory.get(name);
+            if (found != null && !found.isEmpty()) {
+                for (NdiSource s : found) result.putIfAbsent(s.getUrlAddress(), s);
+                continue;
+            }
+            String address = endpoint(name);
+            result.putIfAbsent(address, new NdiSource(name, address));
         }
+        snapshot = result.values().toArray(new NdiSource[0]);
+        return snapshot;
+    }
 
-        // IMPORTANT: no native pointers anymore -> no need to close/dealloc per refresh
-        // previouslyQueriedSources can just be replaced
+    static String endpoint(String host) {
+        return host.contains(":") ? host : host + ":5961";
+    }
 
-        try {
-            // packed = [name0, url0, name1, url1, ...]
-            String[] packed = findGetCurrentSources(instancePointer);
+    public NdiSource getFromQueriedSources(String stableKey) {
+        for (NdiSource s : snapshot) if (stableKey.equals(s.getStableKey())) return s;
+        throw new IllegalArgumentException("Source disappeared: " + stableKey);
+    }
 
-            if (packed == null || packed.length == 0) {
-                this.previouslyQueriedSources = new NdiSource[] {};
-                return this.previouslyQueriedSources;
+    @Override public synchronized void onServiceFound(NsdServiceInfo info) {
+        if (closed) return;
+        active.put(serviceKey(info), info);
+        pending.add(info);
+        resolveNext();
+    }
+
+    // Older Android NSD implementations accept only one outstanding resolution.
+    private void resolveNext() {
+        while (!closed && !resolving && !pending.isEmpty()) {
+            NsdServiceInfo item = pending.remove();
+            String name = item.getServiceName();
+            String key = serviceKey(item);
+            if (active.get(key) != item) continue;
+            resolving = true;
+            try {
+                manager.resolveService(item, new NsdManager.ResolveListener() {
+                    @Override public void onServiceResolved(NsdServiceInfo info) {
+                        synchronized (NdiFinder.this) {
+                            if (!closed && active.get(key) == item && info.getHost() != null) {
+                                String host = info.getHost().getHostAddress();
+                                if (host.contains(":")) host = "[" + host + "]";
+                                sources.put(key, new NdiSource(name, host + ":" + info.getPort(), isOmt(item)));
+                                NdiFinder.this.notifyAll();
+                            }
+                            resolving = false;
+                            resolveNext();
+                        }
+                    }
+                    @Override public void onResolveFailed(NsdServiceInfo info, int code) {
+                        synchronized (NdiFinder.this) {
+                            resolving = false;
+                            resolveNext();
+                        }
+                    }
+                });
+            } catch (RuntimeException e) {
+                resolving = false;
+                Log.w("NDI", "Cannot resolve " + name, e);
             }
-
-            if ((packed.length & 1) != 0) {
-                throw new RuntimeException(
-                        "Native returned malformed packed sources array (odd length): " + packed.length);
-            }
-
-            int count = packed.length / 2;
-            NdiSource[] currentNdiSources = new NdiSource[count];
-
-            for (int i = 0; i < count; i++) {
-                String name = packed[2 * i];
-                String url = packed[2 * i + 1];
-                currentNdiSources[i] = new NdiSource(name, url);
-            }
-
-            this.previouslyQueriedSources = currentNdiSources;
-            rememberHosts(currentNdiSources);
-            return currentNdiSources;
-
-        } catch (RuntimeException rte) {
-            LOG.log(Level.WARNING, rte.getMessage(), rte);
-            return new NdiSource[] {};
         }
     }
 
-    private void rememberHosts(NdiSource[] sources) {
-        boolean added = false;
-        for (NdiSource source : sources) {
-            String host = source.getHost();
-            if (host != null) {
-                added |= knownHosts.add(host);
-            }
-        }
-        if (added) {
-            searchIps();
-        }
+    @Override public synchronized void onServiceLost(NsdServiceInfo info) {
+        active.remove(serviceKey(info));
+        sources.remove(serviceKey(info));
+        notifyAll();
     }
+
+    @Override public synchronized void onStartDiscoveryFailed(String type, int error) { started = false; }
+    @Override public void onStopDiscoveryFailed(String type, int error) {}
+    @Override public void onDiscoveryStarted(String type) {}
+    @Override public synchronized void onDiscoveryStopped(String type) { started = false; }
 
     public synchronized void close() {
-        // Nothing per-source to close anymore
-        previouslyQueriedSources = null;
-
-        if (instancePointer != 0) {
-            findDestroy(instancePointer);
-            instancePointer = 0;
+        closed = true;
+        lookups.shutdownNow();
+        notifyAll();
+        if (omtStarted) {
+            try { manager.stopServiceDiscovery(omtListener); }
+            catch (IllegalArgumentException ignored) { /* already stopped */ }
+        }
+        if (started) {
+            try { manager.stopServiceDiscovery(this); }
+            catch (IllegalArgumentException ignored) { /* already stopped */ }
         }
     }
-
-    private boolean isInstanceUnhealthy() {
-        return instancePointer == 0;
-    }
-
-    // Native methods
-    private native void findDestroy(long finderPtr);
-
-    private native boolean findWaitForSources(long finderPtr, int timeout);
-
-    private native long findCreate(boolean showLocalSources, String groups, String extraIps);
-
-    // CHANGED: was long[]
-    private native String[] findGetCurrentSources(long finderPtr);
 }

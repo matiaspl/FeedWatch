@@ -1,27 +1,43 @@
+// Modified for FeedWatch by the matiaspl fork (application and package identity).
 package de.daubli.feedwatch.ndi;
 
 import de.daubli.feedwatch.sources.VideoSource;
 
 public class NdiSource implements VideoSource {
 
+    // Used by saved manual sources and their existing stable keys.
+    public static final String MANUAL_OMT_PREFIX = "omt://";
+
     private final String name;
 
     private final String urlAddress;
+    private final boolean omt;
 
     public NdiSource(String name, String urlAddress) {
+        this(name, urlAddress, false);
+    }
+
+    NdiSource(String name, String urlAddress, boolean omt) {
+        this.omt = omt;
         this.name = name == null ? "" : name;
         this.urlAddress = urlAddress == null ? "" : urlAddress;
     }
 
     @Override
     public String getSourceName() {
-        return name;
+        return omt && name.equals(MANUAL_OMT_PREFIX + urlAddress) ? urlAddress : name;
     }
 
     @Override
     public String getStableKey() {
-        return "ndi:" + name;
+        return (omt ? "omt:" : "ndi:") + name;
     }
+
+    public String getAudioLevelKey() {
+        return name;
+    }
+
+    public boolean isOmt() { return omt; }
 
     public String getUrlAddress() {
         return urlAddress;
