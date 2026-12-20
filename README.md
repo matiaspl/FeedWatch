@@ -230,7 +230,8 @@ with `adb reverse --remove tcp:16400` after the test.
 
 Standard NDI uses the vendored libnoidea receiver and FFmpeg SpeedHQ decoder.
 HX uses the optional official NDI SDK and its MediaCodec FFmpeg libraries.
-The default build has no SDK binaries and does not offer HX.
+The default local build has no SDK binaries and does not offer HX. GitHub release builds
+set up the official SDK and build the MediaCodec libraries to include HX.
 
 For an HX build, install the official NDI Android SDK locally. Pass its
 directory (containing `include/Processing.NDI.Lib.h` and `lib/<abi>/libndi.so`)

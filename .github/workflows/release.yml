@@ -60,6 +60,36 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build unzip wget
 
+      - name: Cache NDI Android SDK
+        id: cache-ndi
+        uses: actions/cache@v4
+        with:
+          path: sdk/NDI SDK for Android
+          key: ${{ runner.os }}-ndi-android-v6-89d66856582e
+
+      - name: Set up NDI Android SDK
+        if: steps.cache-ndi.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p sdk
+          cd sdk
+          curl -fsSL --retry 3 https://downloads.ndi.tv/SDK/NDI_SDK_Android/Install_NDI_SDK_v6_Android.tar.gz -o ndi-sdk.tar.gz
+          echo "89d66856582e0ab5bbbaced551b9c0efaa71856e29484ed89462c343762d7a3c  ndi-sdk.tar.gz" | sha256sum -c -
+          tar -xf ndi-sdk.tar.gz
+          printf 'y\n' | PAGER=cat bash Install_NDI_SDK_v6_Android.sh > install.log
+          test -f "NDI SDK for Android/include/Processing.NDI.Lib.h"
+
+      - name: Build HX MediaCodec libraries
+        env:
+          ANDROID_NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          test -f "sdk/NDI SDK for Android/include/Processing.NDI.Lib.h"
+          curl -fsSL --retry 3 https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz -o sdk/ffmpeg-7.1.5.tar.xz
+          echo "de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f  sdk/ffmpeg-7.1.5.tar.xz" | sha256sum -c -
+          bash ffmpeg/build-android.sh "$GITHUB_WORKSPACE/sdk/ffmpeg-7.1.5.tar.xz"
+          echo "ORG_GRADLE_PROJECT_ndiSdkDir=$GITHUB_WORKSPACE/sdk/NDI SDK for Android" >> "$GITHUB_ENV"
+
       - name: Grant execute permission for Gradle
         run: chmod +x gradlew
 
