@@ -3,8 +3,11 @@
 FeedWatch is an independent fork of [FeedWatch by daubli](https://github.com/daubli/FeedWatch).
 It uses the Android application ID `de.daubli.feedwatch`. Android installs it separately, with its own settings.
 
-Android app to view [NDI®](https://ndi.video/) or UVC (**U**SB **V**ideo **C**lass) feeds on an Android phone, with the
-monitoring tools of a field monitor. The same app also runs on [Android TV](#android-tv), operated with the remote.
+This fork uses libnoidea fand ffmpeg SpeedHQ codecs
+
+Android app to view [NDI®](https://ndi.video/), [OMT](https://www.openmediatransport.org/) or UVC (**U**SB **V**ideo **C**lass) feeds 
+on an Android phone, with the monitoring tools of a field monitor. The same app also runs on [Android TV](#android-tv), 
+operated with the remote.
 
 - **[Try the original FeedWatch demo](https://feedwatch.daubli.de)**: the app runs right in your browser, with virtual sources and all
   monitoring tools.
