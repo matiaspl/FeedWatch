@@ -260,7 +260,9 @@ public final class StreamNDIVideoRunner implements StreamVideoRunner, Choreograp
                     if (fallback && !rx.stopped && rx.frames == 0) {
                         sdk = true;
                         rx.connected = false;
-                        Log.i("FeedWatch", "Trying libndi for " + endpoint.getSourceName());
+                        Log.i("FeedWatch", "Trying libndi for " + endpoint.getSourceName()
+                                + (rx.unsupportedVideo ? " (unsupported codec " + rx.unsupportedCodec + ")"
+                                : " (libnoidea received no video)"));
                         HxReceiver.capture(rx, endpoint.getSourceName(), endpoint.getUrlAddress(), low);
                     }
                 } else {

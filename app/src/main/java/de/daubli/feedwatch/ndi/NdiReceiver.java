@@ -92,6 +92,7 @@ final class NdiReceiver {
     volatile boolean stopped, enabled, connected;
     volatile long sdkFallbackAt;
     volatile boolean unsupportedVideo;
+    volatile String unsupportedCodec;
     volatile long frames, bytes;
     volatile int tally;
     private final Consumer<String> onRoute;
@@ -114,6 +115,7 @@ final class NdiReceiver {
             ByteBuffer data, ByteBuffer extra) {
         if (routingOnly) return;
         if (sdkFallbackAt != 0 && !FourCCType.fourCCToString(tag).matches("SHQ[0-579]")) {
+            unsupportedCodec = FourCCType.fourCCToString(tag);
             unsupportedVideo = true;
             return;
         }

@@ -1,20 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
 project(FeedWatch)
 set(LIBNOIDEA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/libnoidea" CACHE PATH "Vendored libnoidea")
-# Configure the standard receiver for classic SpeedHQ and optional preview.
+# The patched FFmpeg 9.1 decoder supports SpeedHQ row packets, including
+# skipped macroblocks and DC-only blocks advertised by libnoidea.
 set(receiver "${LIBNOIDEA_DIR}/src/recv.c")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${receiver}")
-file(READ "${receiver}" receiver_source)
-set(enabled [=[=\"true\"]=])
-set(disabled [=[=\"false\"]=])
-foreach(feature shq_skip_block shq_short_dc)
-    string(REPLACE "${feature}${enabled}" "${feature}${disabled}" receiver_source "${receiver_source}")
-endforeach()
-set(android_receiver "${CMAKE_CURRENT_BINARY_DIR}/recv-android.c")
-file(CONFIGURE OUTPUT "${android_receiver}" CONTENT "${receiver_source}" @ONLY)
-add_library(noidea SHARED "${android_receiver}" "${LIBNOIDEA_DIR}/src/scramble.c")
+add_library(noidea SHARED "${receiver}" "${LIBNOIDEA_DIR}/src/scramble.c")
 target_link_libraries(noidea log android)
-set_source_files_properties("${android_receiver}" PROPERTIES
+set_source_files_properties("${receiver}" PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/socket-compat.h")
 target_include_directories(noidea PUBLIC "${LIBNOIDEA_DIR}/include" PRIVATE "${LIBNOIDEA_DIR}/src")
 target_compile_definitions(noidea PRIVATE HAVE_POLL=1)
