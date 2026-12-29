@@ -19,3 +19,7 @@ in the optional NDI SDK receiver.
 
 Apply `patches/libnoidea/0002-video-field-markers.patch` after 0001 to retain
 interlaced field markers. The Android receiver reconstructs each field at full height.
+
+Apply `patches/libnoidea/0003-audio-packet-sync.patch` after 0002 so that an audio
+packet with an unsupported channel or sample count is skipped whole, not left to
+be read as the next packet. `tools/tests/libnoidea-audio.c` covers it.
