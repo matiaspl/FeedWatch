@@ -618,16 +618,6 @@ static int process_audio_packet(internal_recv_ctx_t *ictx, uint32_t header_len,
     audio->sample_rate = GetDWLE(header, 12);
     audio->timecode = GetQWLE(header, 16);
 
-    if (audio->num_channels == 0 || audio->num_channels > NDI_NUM_DATA_POINTERS ||
-        audio->num_samples == 0 || audio->num_samples > 65536) {
-        fprintf(stderr, "Too many channels\n");
-        ret = -1;
-        goto cleanup_audio_capture;
-    }
-
-    for (uint32_t i = 0; i < audio->num_channels; i++)
-        audio->data[i] = NULL;
-
     float scale_factors[16];
     uint32_t num_nonzero_channels = 0;
     int16_t bps = sizeof(int16_t);
@@ -642,6 +632,14 @@ static int process_audio_packet(internal_recv_ctx_t *ictx, uint32_t header_len,
     if (socket_recv(ictx, data, data_len, 0) < 0) {
         if (errno != EAGAIN)
             fprintf(stderr, "Failed to receive audio data\n");
+        ret = -1;
+        goto cleanup_audio_capture;
+    }
+
+    /* Not before the body is read, or it would pass for the next packet. */
+    if (audio->num_channels == 0 || audio->num_channels > NDI_NUM_DATA_POINTERS ||
+        audio->num_samples == 0 || audio->num_samples > 65536) {
+        fprintf(stderr, "Unsupported number of audio channels or samples\n");
         ret = -1;
         goto cleanup_audio_capture;
     }
